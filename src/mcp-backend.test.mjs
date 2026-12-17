@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, chownSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -195,7 +195,7 @@ test('syncLocal replaces legacy Electron commands across all four adapters and k
   const run = async args => args[0] === 'agent' && args.includes('local') ? { agents } : env.run(args)
   const service = new McpService({ ...env.deps, remote: new McpRemote(run) })
   t.after(() => service.dispose())
-  const sync = await service.syncLocal()
+  const sync = await manualSync(service)
   assert.equal(sync.targets[0].state, 'ready')
   assert.deepEqual(sync.targets[0].entries.map(entry => [entry.id, entry.state]), agents.map(agent => [agent.id, 'managed']))
   const launcher = installation.launcher
@@ -210,7 +210,7 @@ test('syncLocal replaces legacy Electron commands across all four adapters and k
   const before = readFileSync(writes, 'utf8')
   assert.deepEqual(before.trim().split('\n').map(JSON.parse).slice(3).map(call => call.slice(0, 3)),
     ['claude', 'codex', 'agy'].flatMap(id => [[id, 'mcp', 'remove'], [id, 'mcp', 'add']]))
-  assert.ok((await service.syncLocal()).targets[0].entries.every(entry => entry.state === 'managed'))
+  assert.ok((await manualSync(service)).targets[0].entries.every(entry => entry.state === 'managed'))
   assert.equal(readFileSync(writes, 'utf8'), before)
 })
 
@@ -230,20 +230,19 @@ test('manual entries retain their exact bytes through status, synchronization an
   const run = async args => args[0] === 'agent' ? { agents: [{ id: 'kimi', name: 'Kimi' }] } : env.run(args)
   const service = new McpService({ ...env.deps, remote: new McpRemote(run) })
   t.after(() => service.dispose())
-  for (const action of [() => service.status(true), () => service.syncLocal()]) {
-    const [entry] = (await action()).targets[0].entries
-    assert.equal(entry.state, 'conflict')
-    assert.equal(entry.errorKind, 'conflict')
-    assert.equal(entry.configPath, file)
-    assert.equal(readFileSync(file, 'utf8'), bytes)
-  }
+  assert.equal((await service.status(true)).targets[0].entries[0].state, 'needs_consent')
+  const [entry] = (await manualSync(service)).targets[0].entries
+  assert.equal(entry.state, 'conflict')
+  assert.equal(entry.errorKind, 'conflict')
+  assert.equal(entry.configPath, file)
+  assert.equal(readFileSync(file, 'utf8'), bytes)
   await service.uninstallLocal()
   assert.equal(readFileSync(file, 'utf8'), bytes)
 
   // Even an Electron-looking entry is external if it contains custom options.
   const custom = bytes.replace(JSON.stringify(alternate), JSON.stringify(helperPath))
   writeFileSync(file, custom)
-  assert.equal((await service.syncLocal()).targets[0].entries[0].state, 'conflict')
+  assert.equal((await manualSync(service)).targets[0].entries[0].state, 'conflict')
   assert.equal(readFileSync(file, 'utf8'), custom)
 })
 
@@ -400,7 +399,10 @@ let raw = ''
 process.stdin.on('data', c => { raw += c; child.stdin.write(c) })
 process.stdin.on('end', () => {
   if (raw) {
-    const frame = JSON.parse(raw)
+    const data = raw.split('\\nPODPOST_END_STATIC_SCRIPT\\n').at(-1)
+    if (!data) return child.stdin.end()
+    const frame = JSON.parse(data)
+    if (Object.hasOwn(frame, 'source')) throw Error('unexpected executable field')
     fs.appendFileSync(env.MCP_TEST_FRAMES, JSON.stringify({ action: frame.action, token: frame.credential?.token }) + '\\n')
   }
   child.stdin.end()
@@ -408,6 +410,11 @@ process.stdin.on('end', () => {
 child.stdin.on('error', () => {})
 child.on('close', status => process.exit(status))
 `
+
+async function manualSync(service) {
+  const { consentId } = await service.previewLocal('once')
+  return service.syncLocal(consentId)
+}
 
 function paired(t, remotePath) {
   const root = sandbox(t)
@@ -440,6 +447,23 @@ function paired(t, remotePath) {
   }
   return { root, remoteHome, localHome, marker, argv, frames, run, storage, deps, changeAnchor() { generation++ } }
 }
+
+test('the shipped SSH program reads operations from a separate descriptor and rejects executable fields', async () => {
+  const script = readFileSync(new URL('./mcp-ssh.cjs', import.meta.url))
+  async function run(frame) {
+    const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'inherit', 'pipe'] })
+    const closed = new Promise((resolve, reject) => { child.on('close', resolve); child.on('error', reject) })
+    child.stdin.end(script)
+    child.stdio[3].end(JSON.stringify(frame))
+    let output = ''
+    for await (const chunk of child.stdout) output += chunk
+    assert.equal(await closed, 0)
+    assert.match(output, /PODPOST_IDENTITY [a-f0-9]{64}/)
+    return JSON.parse(output.split('PODPOST_MCP ')[1])
+  }
+  assert.ok((await run({ action: 'probe' })).ok)
+  assert.deepEqual(await run({ action: 'probe', source: 'unused' }), { ok: false, code: 'remote_operation_failed' })
+})
 
 test('SSH Agent operations accept 0775 UPG profiles, report a missing CLI and still reject 0777', async t => {
   const env = paired(t, home => {
@@ -741,12 +765,48 @@ test('retrying an offline account-only cleanup preserves the remote installation
   assert.equal(existsSync(launcher), false)
 })
 
+test('legacy default-on is read-only until the reviewed profile paths are approved', async t => {
+  const env = paired(t)
+  env.storage.set('bundled-mcp', { localAuto: true })
+  const agents = ['codex', 'kimi'].map(id => ({ id, name: id }))
+  const run = args => args[0] === 'agent' ? Promise.resolve({ agents }) : env.run(args)
+  const create = () => {
+    const service = new McpService({ ...env.deps, remote: new McpRemote(run) })
+    t.after(() => service.dispose())
+    return service
+  }
+  const settings = join(env.localHome, '.codex')
+  mkdirSync(settings)
+  const marker = join(env.localHome, 'codex-invoked')
+  tool(join(env.root, 'bin'), 'codex', "require('fs').writeFileSync(" + JSON.stringify(marker) + ", 'yes');console.log('[]')")
+  const service = create()
+  const account = { owner: 'alice', url: 'https://example.invalid', token: 'local-test' }
+  await service.setSession(account.owner, account)
+  await service.init()
+  service.writeAccount(account.owner, account.url, account.token)
+  assert.equal((await service.reconcile()).localAuto, false)
+  await service.status(true)
+  const preview = await service.previewLocal('auto')
+  const kimi = join(env.localHome, '.kimi-code', 'mcp.json')
+  assert.deepEqual(preview.configPaths, [join(settings, 'config.toml'), kimi])
+  assert.equal(preview.runtimePath, join(env.deps.podpost, 'mcp'))
+  await assert.rejects(service.syncLocal(preview.consentId), { code: 'needs_consent' })
+  assert.equal(existsSync(marker), false)
+  assert.equal(existsSync(env.deps.podpost), false)
+  assert.equal(existsSync(kimi), false)
+  assert.equal((await service.setAutoInstall(true, preview.consentId)).localAuto, true)
+  assert.ok(existsSync(marker) && existsSync(kimi))
+  assert.equal(read(preview.accountPath).owner, account.owner)
+  assert.equal((await create().reconcile()).localAuto, true)
+  await assert.rejects(service.setAutoInstall(true, preview.consentId), { code: 'needs_consent' })
+})
+
 test('disabled local auto-install rehydrates installed and uninstalled states on first status after restart', async t => {
   const env = paired(t)
   const service = () => new McpService({ ...env.deps, remote: new McpRemote(env.run) })
   const original = service()
   t.after(() => original.dispose())
-  assert.equal((await original.syncLocal()).targets[0].installedVersion, agentPayload().version)
+  assert.equal((await manualSync(original)).targets[0].installedVersion, agentPayload().version)
   await original.setAutoInstall(false)
   original.dispose()
   const restarted = service()
@@ -793,7 +853,14 @@ test('Worker MCP IPC starts with its session and journals remote cleanup when lo
     deactivate: () => desk?.dispose()
   }, { host })
   t.after(() => worker.deactivate())
-  assert.equal((await worker.request('mcp.status', {})).localAuto, true)
+  assert.equal((await worker.request('mcp.status', {})).localAuto, false)
+  assert.equal(existsSync(join(env.localHome, '.podpost/mcp')), false)
+  assert.equal(existsSync(join(env.localHome, '.podpost/plugin-account/account.json')), false)
+  await assert.rejects(worker.request('mcp.syncLocal', {}))
+  await assert.rejects(worker.request('mcp.setAutoInstall', { enabled: true }))
+  const once = await worker.request('mcp.localPreview', { mode: 'once' })
+  await worker.request('mcp.syncLocal', { consentId: once.consentId })
+  await assert.rejects(worker.request('mcp.syncLocal', { consentId: once.consentId }))
   const preview = await worker.request('mcp.remotePreview', { environmentId: 'paired', mode: 'once' })
   assert.equal(preview.willSyncAccount, true)
   assert.equal((await worker.request('mcp.syncRemote', { environmentId: 'paired', consentId: preview.consentId }))

@@ -433,7 +433,7 @@ body.dragging-card, body.dragging-card * { cursor: grabbing !important; user-sel
 .modal { position: fixed; inset: 0; z-index: 70; background: rgb(0 0 0 / .34); display: flex; align-items: center; justify-content: center; padding: 16px; }
 .dialog { max-height: calc(100dvh - 24px); overflow-y: auto; width: 100%; max-width: 320px; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 9px; box-shadow: 0 24px 64px rgb(0 0 0 / .35); }
 .dialog h3 { font-size: 13px; }
-.dialog p { font-size: 12px; color: var(--muted-fg); line-height: 1.5; word-break: break-word; }
+.dialog p { white-space: pre-line; font-size: 12px; color: var(--muted-fg); line-height: 1.5; word-break: break-word; }
 .dialog .dialog-note { font-size: 10.5px; color: var(--muted-fg); opacity: .85; }
 .dialog .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 2px; }
 

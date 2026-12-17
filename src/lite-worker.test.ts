@@ -13,7 +13,7 @@ import { hostError, mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { LiteClient, ServerStream, defaultFetch } from './lite-client'
 import { start, type ContextDesk, type WorkerOptions } from './worker'
-import { agentPayload, installer } from './mcp-installer'
+import { installer } from './mcp-installer'
 import type { BotTriggerRecord } from './protocol'
 
 const requireModule = createRequire(import.meta.url)
@@ -53,7 +53,10 @@ async function desktop(host = mockHost(), options: WorkerOptions = {}, withApi =
   let desk: ContextDesk
   const worker = await mountWorker({
     default: api => {
-      desk = start(withApi(api), { ...options, accountHome, orcaSpawn: async () => ({ stdout: '{}', code: 1, timedOut: false }) })
+      desk = start(withApi(api), { ...options, accountHome, orcaSpawn: async (_bin, args) => {
+        const result = args[0] === 'status' ? { appRunning: true } : args[0] === 'agent' ? { agents: [] } : {}
+        return { stdout: JSON.stringify({ ok: true, result }), code: 0, timedOut: false }
+      } })
     },
     deactivate: () => desk.dispose()
   }, { host })
@@ -118,13 +121,7 @@ test('desktop Lite logs in against SQLite, synchronizes DM cards and attachments
     await assert.rejects(alice.worker.request('kb.banks'), /Hindsight/)
     await assert.rejects(alice.worker.request('rooms.cardArchive', { roomId: randomUUID(), cardId: randomUUID(), bank: 'example' }), /Hindsight/)
     const profile = join(alice.accountHome, 'plugin-account', 'account.json')
-    await eventually(async () => {
-      try { return JSON.parse(await readFile(profile, 'utf8')).backend === 'lite' } catch { return false }
-    }, 'Lite MCP profile was not emitted')
-    const saved = JSON.parse(await readFile(profile, 'utf8'))
-    assert.equal(saved.url, first.url)
-    assert.equal(saved.owner, 'alice')
-    assert(saved.token === alice.token())
+    await assert.rejects(readFile(profile), { code: 'ENOENT' })
 
     const sent = await alice.worker.request('card.send', { to: 'bob', card })
     const id = sent.memoryId!
@@ -337,7 +334,8 @@ test('desktop Lite credentials run all eleven tools from the standalone agent an
       url: server.url, inviteCode: server.app.accounts.invite(null), username: 'alice', password
     })
     const installed = installer.target(desktopAlice.accountHome)
-    installed.install(agentPayload())
+    const preview = await desktopAlice.worker.request('mcp.localPreview', { mode: 'once' })
+    await desktopAlice.worker.request('mcp.syncLocal', { consentId: preview.consentId })
     for (const entry of [requireModule.resolve('../agent/mcp.js'), installed.launcher]) {
       const mcp = client({
         PATH: process.env.PATH, HOME: desktopAlice.home, USERPROFILE: desktopAlice.home,

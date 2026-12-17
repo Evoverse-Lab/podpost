@@ -102,8 +102,8 @@ export function orcaSettings(ctx: AppContext): HTMLElement {
     select.value = orca.identity?.selector ?? ''
     select.addEventListener('change', () => void settings.saveWorkspace(select.value))
     content.append(h('div', { class: 'field' }, h('label', { attrs: { for: select.id }, text: t('身份终端工作区') }),
-      select, h('span', { class: 'hint', text: t('默认优先使用 Bot 家目录。') })))
-  } else content.append(inlineNotice(orca.error || t('交给 Bot 或启动 worker 需要身份终端，终端直投与聊天仍可使用。'), t('本机还没有 Orca Bot')))
+      select, h('span', { class: 'hint', text: t('默认优先使用本机 Bot 家目录，其次是文件夹和 Git 工作区。') })))
+  } else content.append(inlineNotice(orca.error || t('首次提交交接时，Podpost 会在 ~/.podpost/ 下创建本地回执工作区。'), orca.error ? t('工作区读取失败') : t('尚无本机回执工作区')))
   if (settings.orcaError) content.append(inlineNotice(settings.orcaError, t('Orca 设置读取失败'),
     button(t('重新读取'), () => void settings.loadOrca(), settings.orcaBusy, 'btn sm ghost')))
   return detail()

@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { join, sep } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
-import type { McpEntryStatus, McpState, McpTargetStatus, OrcaInstalledAgent } from './protocol'
+import type { McpEntryStatus, McpLocalPreview, McpState, McpTargetStatus, OrcaInstalledAgent } from './protocol'
 import { agentPayload, installer, type McpCredential, type McpNode, type McpPayload } from './mcp-installer'
 import { agentRegistry, McpBots } from './mcp-agents'
 import { McpRemote, type McpEnvironment, type McpRemoteBinding } from './mcp-remote'
@@ -18,7 +20,7 @@ type RemoteRecord = {
   bots: Record<string, string>
 }
 
-type Settings = { localAuto: boolean; localRemoved: boolean; localBots: Record<string, string>; remotes: Record<string, RemoteRecord> }
+type Settings = { localAuto: boolean; localPaths?: string[]; localBots: Record<string, string>; remotes: Record<string, RemoteRecord> }
 type Deps = {
   storage: OrcaWorkerApi['storage']
   account: AccountFile
@@ -36,7 +38,8 @@ const STORAGE = 'bundled-mcp'
 const remoteUnavailable = { code: 'offline', message: '远端暂时不可用，待恢复后重试' }
 
 export class McpService {
-  private settings: Settings = { localAuto: true, localRemoved: false, localBots: {}, remotes: {} }
+  private settings: Settings = { localAuto: false, localBots: {}, remotes: {} }
+  private localPreview?: McpLocalPreview & { expires: number; epoch: number }
   private readonly views = new Map<string, McpTargetStatus>()
   private known: McpEnvironment[] = []
   private discovery?: Promise<void>
@@ -45,6 +48,7 @@ export class McpService {
   private loading?: Promise<void>
   private initialLocalProbe?: Promise<void>
   private write = Promise.resolve()
+  private active = false
   private queue = Promise.resolve()
   private credential?: McpCredential
   private savingAuthorization?: { record: RemoteRecord; wasAuto: boolean }
@@ -72,7 +76,9 @@ export class McpService {
     const saved = await this.deps.storage.get(STORAGE) as Partial<Settings> | null
     if (saved) {
       this.settings = {
-        localAuto: saved.localAuto !== false, localRemoved: saved.localRemoved === true,
+        // Older releases persisted default-on settings without recording consent.
+        localAuto: saved.localAuto === true && Array.isArray(saved.localPaths) && saved.localPaths.every(p => typeof p === 'string'),
+        localPaths: saved.localPaths,
         localBots: saved.localBots ?? {}, remotes: saved.remotes ?? {}
       }
     }
@@ -82,9 +88,15 @@ export class McpService {
     } catch { /* The local status reports the packaging failure. */ }
   }
 
-  private save() {
-    const snapshot = JSON.parse(JSON.stringify(this.settings)) as JsonValue
-    const result = this.write.then(() => this.deps.storage.set(STORAGE, snapshot))
+  private save(local?: Pick<Settings, 'localAuto' | 'localPaths'>) {
+    const remoteSnapshot = { localBots: this.settings.localBots, remotes: this.settings.remotes }
+    const records = JSON.parse(JSON.stringify(remoteSnapshot))
+    const result = this.write.then(async () => {
+      const consent = local ?? { localAuto: this.settings.localAuto, localPaths: this.settings.localPaths }
+      const value = { ...records, localAuto: consent.localAuto, ...(consent.localPaths && { localPaths: consent.localPaths }) }
+      await this.deps.storage.set(STORAGE, value as JsonValue)
+      if (local) Object.assign(this.settings, local)
+    })
     this.write = result.catch(() => {})
     return result
   }
@@ -93,7 +105,8 @@ export class McpService {
     const result = this.queue.then(async () => {
       await this.init()
       if (this.disposed) throw codedError('unavailable', 'MCP 服务已停止')
-      return operation()
+      this.active = true
+      try { return await operation() } finally { this.active = false }
     })
     this.queue = result.then(() => {}, () => {})
     return result
@@ -205,7 +218,7 @@ export class McpService {
     await this.init()
     if (refresh || !this.discovered) await this.discover()
     if (!refresh) {
-      if (!this.settings.localAuto && !this.initialLocalProbe) {
+      if (!this.active && !this.settings.localAuto && !this.initialLocalProbe) {
         return this.run(async () => { await this.probeInitialLocal(); return this.snapshot() })
       }
       await this.initialLocalProbe
@@ -231,7 +244,7 @@ export class McpService {
   }
 
   writeAccount(owner: string, url: string, token: string) {
-    if (!this.settings.localRemoved) this.deps.account.write(owner, url, token, 'lite')
+    if (this.settings.localAuto) this.deps.account.write(owner, url, token, 'lite')
   }
 
   /** Update the upload gate and journal revocation without waiting for a network operation. */
@@ -242,6 +255,7 @@ export class McpService {
     this.credential = credential
     if (changed) {
       this.sessionEpoch++
+      this.localPreview = undefined
       this.deps.remote.discardPreviews()
     }
     await this.init()
@@ -260,6 +274,7 @@ export class McpService {
   suspendSession() {
     this.sessionEpoch++
     this.credential = undefined
+    this.localPreview = undefined
     this.deps.remote.discardPreviews()
   }
 
@@ -283,7 +298,7 @@ export class McpService {
     return this.run(() => this.reconcileRemotes(false))
   }
 
-  private async localSync(write: boolean) {
+  private async localSync(write: boolean, paths = this.settings.localPaths ?? []) {
     const id = 'local'
     try {
       if (write) this.view(id, { state: 'busy' })
@@ -295,7 +310,12 @@ export class McpService {
       if (write) installedVersion = this.installation.install(this.payloadForInstall())
       if (installedVersion) this.view(id, { installedVersion, node, account })
       const agents = await this.deps.remote.agents(id)
-      const entries = agentRegistry.registry(this.deps.home, this.deps.podpost, node.path).reconcile(agents, write)
+      const registry = agentRegistry.registry(this.deps.home, this.deps.podpost, node.path)
+      const candidates = registry.preview(agents)
+      const approved = new Set(candidates.filter(e => e.configPath && paths.includes(e.configPath)).map(e => e.id))
+      const checked = write || this.settings.localAuto
+        ? registry.reconcile(agents.filter(agent => approved.has(agent.id)), write) : []
+      const entries = candidates.map(entry => checked.find(item => item.id === entry.id) ?? entry)
       const bots = await this.botStatuses(id, this.settings.localBots, !!installedVersion)
       const upgrade = previousVersion && previousVersion !== installedVersion
       this.finish(id, [...entries, ...bots], {
@@ -305,38 +325,54 @@ export class McpService {
     } catch (error) { this.failure(id, error) }
   }
 
-  syncLocal() {
+  previewLocal(mode: McpLocalPreview['mode']) {
     return this.run(async () => {
-      if (this.settings.localRemoved) {
-        this.settings.localRemoved = false
-        await this.save()
-      }
-      const credential = this.credential
-      if (credential) this.writeAccount(credential.owner, credential.url, credential.token)
-      await this.localSync(true)
-      return this.emit()
+      if (mode !== 'once' && mode !== 'auto') throw codedError('invalid_params', '本机同步模式无效')
+      const epoch = this.sessionEpoch
+      const agents = await this.deps.remote.agents('local')
+      const registry = agentRegistry.registry(this.deps.home, this.deps.podpost)
+      const configPaths = [...new Set(registry.preview(agents).flatMap(entry => entry.configPath ? [entry.configPath] : []))]
+      const preview: McpLocalPreview = { homePrefix: this.deps.home + sep, consentId: randomUUID(), mode, configPaths,
+        runtimePath: this.installation.root, accountPath: join(this.deps.podpost, 'plugin-account', 'account.json') }
+      this.localPreview = { ...preview, epoch, expires: Date.now() + 300_000 }
+      return preview
     })
   }
 
-  setAutoInstall(enabled: boolean) {
+  private consumeLocal(consentId: string | undefined, mode: McpLocalPreview['mode']) {
+    const preview = this.localPreview
+    if (!preview || preview.consentId !== consentId || preview.mode !== mode ||
+        preview.expires <= Date.now() || preview.epoch !== this.sessionEpoch) {
+      throw codedError('needs_consent', '请重新预览并确认本机 MCP 设置')
+    }
+    this.localPreview = undefined
+    return preview.configPaths
+  }
+
+  private async installLocal(paths: string[]) {
+    const credential = this.credential
+    if (credential) this.deps.account.write(credential.owner, credential.url, credential.token, 'lite')
+    await this.localSync(true, paths)
+    return this.emit()
+  }
+
+  syncLocal(consentId?: string) {
+    return this.run(() => this.installLocal(this.consumeLocal(consentId, 'once')))
+  }
+
+  setAutoInstall(enabled: boolean, consentId?: string) {
     return this.run(async () => {
-      this.settings.localAuto = enabled
-      if (enabled) this.settings.localRemoved = false
-      await this.save()
-      if (enabled) {
-        const credential = this.credential
-        if (credential) this.writeAccount(credential.owner, credential.url, credential.token)
-        await this.localSync(true)
-      }
-      return this.emit()
+      if (typeof enabled !== 'boolean') throw codedError('invalid_params', '本机同步模式无效')
+      const paths = enabled ? this.consumeLocal(consentId, 'auto') : undefined
+      await this.save({ localAuto: enabled, localPaths: paths })
+      return paths ? this.installLocal(paths) : this.emit()
     })
   }
 
   uninstallLocal() {
     return this.run(async () => {
-      this.settings.localAuto = false
-      this.settings.localRemoved = true
-      await this.save()
+      this.localPreview = undefined
+      await this.save({ localAuto: false, localPaths: undefined })
       try {
         this.deps.account.clear()
         for (const [name, owned] of Object.entries(this.settings.localBots)) {
@@ -556,6 +592,7 @@ export class McpService {
   dispose() {
     this.disposed = true
     this.credential = undefined
+    this.localPreview = undefined
     this.deps.remote.discardPreviews()
     clearTimeout(this.timer)
   }

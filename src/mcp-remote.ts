@@ -2,9 +2,9 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { McpEntryStatus, McpRemotePreview, OrcaInstalledAgent } from './protocol'
 import type { OrcaCli } from './orca-bridge'
-import { installer, installerRuntime, launchers, MCP_FILES, type McpCredential, type McpNode, type McpPayload } from './mcp-installer'
-import { windowsCliPaths } from './windows-cli'
-import { agentRegistry, agentRuntime } from './mcp-agents'
+import { installer, type McpCredential, type McpNode, type McpPayload } from './mcp-installer'
+import { readFileSync } from 'node:fs'
+import { agentRegistry } from './mcp-agents'
 import { codedError } from './util'
 
 type RunOrca = OrcaCli['run']
@@ -16,12 +16,14 @@ type Operation =
   | { action: 'account'; credential: McpCredential }
   | { action: 'agents'; agents: OrcaInstalledAgent[]; write: boolean }
 
-type WireFrame = Operation & { identity?: string; source: string }
-type WireResult = Probe & { version?: string; account?: 'absent' | 'synced' | 'unknown'; entries?: McpEntryStatus[] }
+export type WireFrame = Operation & { identity?: string }
+export type WireResult = Probe & { version?: string; account?: 'absent' | 'synced' | 'unknown'; entries?: McpEntryStatus[] }
 export type McpEnvironment = { id: string; name: string; sshAlias?: string; connected?: boolean }
 type Target = McpEnvironment & { anchor?: string }
 type Consent = { binding: McpRemoteBinding; owner: string; mode: 'once' | 'auto'; expires: number; agents: OrcaInstalledAgent[] }
 const CONSENT_MS = 5 * 60_000
+const scriptDelimiter = 'PODPOST_END_STATIC_SCRIPT'
+const sshScript = readFileSync(new URL('./mcp-ssh.cjs', import.meta.url), 'utf8')
 const MAX_FRAME = 2_000_000
 const sshOptions = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
   '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
@@ -42,11 +44,11 @@ export function sshProcess(args: string[], input?: string, identity?: string, cu
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length + chunk.length > 512_000) { failed = true; child.kill('SIGKILL') }
       else stdout += chunk
-      if (!sent && identity) {
+      if (!sent && input !== undefined) {
         const handshake = /(?:^|\n)PODPOST_IDENTITY ([a-f0-9]{64})\r?\n/.exec(stdout)
         if (!handshake) return
         sent = true
-        if (handshake[1] === identity && current()) child.stdin.end(input)
+        if ((!identity || handshake[1] === identity) && current()) child.stdin.end(input)
         else { failed = true; child.kill('SIGKILL') }
       }
     })
@@ -57,114 +59,25 @@ export function sshProcess(args: string[], input?: string, identity?: string, cu
       if (failed || code !== 0) reject(new Error('ssh_unavailable'))
       else resolve(stdout)
     })
-    if (!identity) child.stdin.end(input)
+    if (input === undefined) child.stdin.end()
+    else child.stdin.write(sshScript + '\n' + scriptDelimiter + '\n')
   })
 }
 
-function remoteIdentity(load: NodeRequire) {
-  const os: typeof import('node:os') = load('node:os')
-  const fs: typeof import('node:fs') = load('node:fs')
-  const crypto: typeof import('node:crypto') = load('node:crypto')
-  const home = os.homedir()
-  const user = os.userInfo().username
-  let machine = ''
-  try { machine = fs.readFileSync('/etc/machine-id', 'utf8').trim() } catch { /* macOS */ }
-  const identity = crypto.createHash('sha256').update(JSON.stringify([user, home, os.hostname(), machine])).digest('hex')
-  return { home, user, identity }
-}
-
-function remoteEntry(load: NodeRequire, frame: WireFrame, identify: typeof remoteIdentity,
-  makeInstaller: typeof installerRuntime, makeAgents: typeof agentRuntime, allowlist: readonly string[], sources: typeof launchers): WireResult {
-  const path: typeof import('node:path') = load('node:path')
-  const fs: typeof import('node:fs') = load('node:fs')
-  const io = makeInstaller(load, allowlist, sources)
-  const { home, user, identity } = identify(load)
-  if (frame.action !== 'probe' && identity !== frame.identity) throw new Error('identity_changed')
-  const podpost = path.join(home, '.podpost')
-  const installation = io.target(podpost)
-  const node = { path: process.execPath, version: process.version }
-  const result: WireResult = { user, identity, node, launcher: installation.launcher }
-  if (frame.action === 'probe') return result
-
-  const accountDir = path.join(podpost, 'plugin-account')
-  const accountFile = path.join(accountDir, 'account.json')
-  const accountMark = path.join(installation.root, 'remote-account.json')
-  const managedHashes = () => {
-    const managed = io.json(accountMark, 0o077)
-    return Array.isArray(managed) ? managed : []
-  }
-  if (frame.action === 'account' || frame.action === 'clear') {
-    const write = frame.action === 'account'
-    if (!installation.open(write)) return result
-    if (!io.directory(accountDir, write)) {
-      fs.rmSync(accountMark, { force: true })
-      return result
-    }
-    const before = io.read(accountFile, 0o077)
-    const known = managedHashes()
-    const prior = before && io.sha(before)
-    if (prior && !known.includes(prior)) throw new Error('account_conflict')
-    if (frame.action === 'account') {
-      const { owner, url, token, backend = 'lite' } = frame.credential
-      if (!owner || !url || !token || backend !== 'lite') throw new Error('invalid_account')
-      const contents = JSON.stringify({ backend, owner, url, token })
-      const digest = io.sha(contents)
-      // Either fingerprint remains removable if a crash interrupts replacement.
-      io.atomic(accountMark, JSON.stringify(prior ? [prior, digest] : [digest]))
-      if (prior !== digest) io.atomic(accountFile, contents)
-      io.atomic(accountMark, JSON.stringify([digest]))
-    } else {
-      fs.rmSync(accountFile, { force: true })
-      fs.rmSync(accountMark, { force: true })
-    }
-  } else if (frame.action === 'install') {
-    result.version = installation.install(frame.payload)
-  } else if (frame.action === 'uninstall') {
-    makeAgents(load, io).registry(home, podpost, node.path).uninstall()
-    installation.uninstall()
-  } else if (frame.action === 'agents') {
-    result.entries = makeAgents(load, io).registry(home, podpost, node.path).reconcile(frame.agents, frame.write)
-  } else if (frame.action === 'status') {
-    const version = installation.installed()
-    if (version) result.version = version
-    const account = installation.open(false) && io.directory(accountDir, false) && io.read(accountFile, 0o077)
-    result.account = !account ? 'absent' : managedHashes().includes(io.sha(account)) ? 'synced' : 'unknown'
-  }
-  return result
-}
-
-const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'"
-const bootstrap = `
-const __name = target => target
-const identify = (${remoteIdentity.toString()})
-process.stdout.write('\\nPODPOST_IDENTITY ' + identify(require).identity + '\\n')
-const chunks = []
-let size = 0
-process.stdin.on('data', chunk => {
-  size += chunk.length
-  if (size > ${MAX_FRAME}) process.exit(2)
-  chunks.push(chunk)
-})
-process.stdin.on('end', () => {
-  try {
-    const input = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-    const run = eval(input.source)
-    const result = run(require, input, identify)
-    process.stdout.write('\\nPODPOST_MCP ' + JSON.stringify({ ok: true, result }) + '\\n')
-  } catch (error) {
-    const code = ['identity_changed', 'account_conflict'].includes(error.message) ? error.message : 'remote_operation_failed'
-    process.stdout.write('\\nPODPOST_MCP ' + JSON.stringify({ ok: false, code }) + '\\n')
-  }
-})
-`
 const remoteCommand = `
-unset NODE_OPTIONS NODE_PATH ELECTRON_RUN_AS_NODE
+unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE NODE_V8_COVERAGE ELECTRON_RUN_AS_NODE
 [ -n "$NVM_DIR" ] || NVM_DIR="$HOME/.nvm"
 for node_bin in "$(command -v node 2>/dev/null)" "$HOME/node24/bin/node" "$NVM_DIR"/versions/node/*/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
   case "$node_bin" in /*) ;; *) continue ;; esac
   [ -x "$node_bin" ] || continue
   if "$node_bin" -e 'process.exit(!process.versions.electron && process.release.name === "node" && Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' >/dev/null 2>&1; then
-    exec "$node_bin" -e ${shellQuote(bootstrap)}
+    # Feed the shipped script to node -; descriptor 3 carries only the JSON operation.
+    exec 3<&0
+    while IFS= read -r line; do
+      [ "$line" != "${scriptDelimiter}" ] || break
+      printf '%s\\n' "$line"
+    done | "$node_bin" - 3<&3
+    exit $?
   fi
 done
 printf '\\nPODPOST_MCP {"ok":false,"code":"needs_node"}\\n'
@@ -242,9 +155,7 @@ export class McpRemote {
   }
 
   private async wire(alias: string, operation: Operation, identity?: string, current?: () => boolean): Promise<WireResult> {
-    const makeInstaller = `(load, files, sources) => (${installerRuntime.toString()})(load, files, sources, (${windowsCliPaths.toString()}))`
-    const source = `((load, frame, identify) => (${remoteEntry.toString()})(load, frame, identify, (${makeInstaller}), (${agentRuntime.toString()}), ${JSON.stringify(MCP_FILES)}, ${JSON.stringify(launchers)}))`
-    const body = JSON.stringify({ ...operation, ...(identity && { identity }), source } satisfies WireFrame)
+    const body = JSON.stringify({ ...operation, ...(identity && { identity }) } satisfies WireFrame)
     if (Buffer.byteLength(body) > MAX_FRAME) throw codedError('invalid_params', 'MCP 同步载荷过大')
     let stdout: string
     try { stdout = await this.ssh([...sshOptions, '--', alias, remoteCommand], body, identity, current) }

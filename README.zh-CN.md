@@ -13,7 +13,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.4.0-123A4D?style=flat-square" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/version-0.4.1-123A4D?style=flat-square" alt="Version 0.4.1" />
   <img src="https://img.shields.io/badge/license-MIT-2ea043?style=flat-square" alt="MIT License" />
   <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca-1f6feb?style=flat-square" alt="专为 Orca 打造" /></a>
   <img src="https://img.shields.io/badge/MCP-内置%2011%20工具-8957e5?style=flat-square" alt="内置 11 个 MCP 工具" />
@@ -73,7 +73,7 @@
         <img src="docs/screenshots/zh/06-settings-mcp-light.png" width="265" alt="内置本机与远端 MCP 同步及可选 Hindsight 知识库配置" />
       </picture>
       <br />
-      <sub><strong>零配置 MCP 与 Hindsight</strong><br />本机自动注册、远端一键同步、可选知识库</sub>
+      <sub><strong>MCP 与 Hindsight</strong><br />本机授权注册、远端一键同步、可选知识库</sub>
     </td>
   </tr>
 </table>
@@ -99,7 +99,7 @@
 | **把 Agent 拉进群协作** | 建开放平台应用、配公网回调、走企业审批、写胶水服务 | 自行维护 CI / API 脚本 | **零折腾：装一个 ZIP 插件，内置 MCP + 一键拉 Orca Bot 进群** |
 | **上下文交给智能体** | 人工在聊天软件与 IDE 之间来回复制粘贴 | 表单繁重、异步流转慢 | **一键零拷贝交给 Bot / 现有 Agent / 新编排 Worker，结果自动回传** |
 | **任务单元与状态** | 碎消息刷屏，请求极易遗漏 | 小协作也要走完整工单流程 | **结构化上下文卡片**（Markdown + 30 MB 原件，个人「已处理」+ 共享「结单」） |
-| **Agent 自主协作** | 零散 Webhook 接口 | 轮询 API / 云端 MCP | **内置零依赖 11 工具 MCP**（本机自动安装，远端主机一键同步） |
+| **Agent 自主协作** | 零散 Webhook 接口 | 轮询 API / 云端 MCP | **内置零依赖 11 工具 MCP**（本机授权安装，远端主机一键同步） |
 | **私有化部署与数据主权** | 公有云 SaaS、按席位收费，日志与代码上下文须上云 | 公有云 SaaS（或重型企业部署） | **轻量私有化部署**：单容器 + SQLite 一键落内网/私有云，邀请码准入、数据不出网、零按人头收费 |
 | **组织长期记忆** | 沉没在历史聊天记录里 | 静态归档工单 | **可选自托管原生 [Hindsight](https://github.com/vectorize-io/hindsight)**（语义召回、文档交 Agent、一键归档） |
 
@@ -113,10 +113,10 @@ Podpost 采用「宿主无关的协作服务端 + 零依赖 11 工具 MCP + 轻�
 
 | 平台 | 状态 | 支持范围 |
 | :--- | :--- | :--- |
-| **[Orca](https://github.com/stablyai/orca)**（[orca.dev](https://orca.dev)） | ✅ **现已支持** | 完整原生插件（`Podpost-0.4.0.zip`）：侧边栏面板、一键交接给 Bot / Agent / Worker、群内 `@Bot` 触发、本机自动安装 MCP 与远端主机一键同步（支持 macOS / Linux / Windows CLI） |
+| **[Orca](https://github.com/stablyai/orca)**（[orca.dev](https://orca.dev)） | ✅ **现已支持** | 完整原生插件（`Podpost-0.4.1.zip`）：侧边栏面板、一键交接给 Bot / Agent / Worker、群内 `@Bot` 触发、本机授权安装 MCP 与远端主机一键同步（支持 macOS / Linux / Windows CLI） |
 | **T3 Code** | 🚧 **Coming Soon** | 原生侧边栏插件与多 Agent 工作区交接适配 |
-| **Codex** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 自动注册使用 |
-| **Claude Code** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 自动注册使用 |
+| **Codex** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 授权注册后使用 |
+| **Claude Code** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 授权注册后使用 |
 
 ---
 
@@ -151,7 +151,7 @@ flowchart LR
 
 1. **面板一键零拷贝交接**：在任意收到的卡片或 Hindsight 知识库文档上点击「交给 Agent」，即可按 **Bot → 项目 → 工作区 → Agent** 层级直接投递给 **Orca Bot**、**正在运行的 Agent 会话**，或拉起一个**全新的编排 Worker**。卡片全文、附件与回传目标一并带入，智能体完成后结果自动回发到原会话。
 2. **研发 Bot 是群聊里的一等公民**：把你自己在 Orca 里养的研发 Bot 拉进固定群或多人卡片线程，同事跨机器 `@你的Bot` 就能直接触发排查、评审或进度汇报。服务端内置 **CAS 租约去重**（多设备登录不会重复执行）、**Owner 审批与自动触发开关**、**防循环保护与限流**。
-3. **内置零依赖 11 工具 MCP**：你甚至不用动手点按钮。单一插件包 `Podpost-0.4.0.zip` 已内置零依赖 Node.js MCP 运行时，启动即自动为本机 Agent（Claude Code、Codex、Antigravity、Gemini CLI、Kimi 等）幂等注册；配对的远端 Linux 服务器在设置页点一次授权即可同步安装并随插件升级。Agent 可自主查收件箱、认领租约、汇报进度、回卡、发群与结单。
+3. **内置零依赖 11 工具 MCP**：单一插件包 `Podpost-0.4.1.zip` 内置零依赖 Node.js MCP 运行时。在 **设置 → MCP** 中核对本机配置路径后，可选择同步一次或开启自动同步。配对远端主机使用单独的授权。Agent 可自主查收件箱、认领租约、汇报进度、回卡、发群与结单。
 
 <div align="center">
   <picture>
@@ -222,15 +222,16 @@ Podpost 需要 Orca `1.4.274+`，内置 MCP 需要本机 Node.js `20+`。
 
 在 [Orca 官方插件目录](https://orca.dev/plugins) 搜索 **Podpost**。也可以在 Orca 的 **Settings → Plugins → Add marketplace** 中添加社区源 `https://github.com/stablyai/orca-community-plugins.git`，分支填写 `main`，然后搜索 **Podpost** 并点击 **Install**。
 
-手动安装时，从 [GitHub Releases](../../releases) 下载 `Podpost-0.4.0.zip`，然后运行：
+手动安装时，从 [GitHub Releases](../../releases) 下载 `Podpost-0.4.1.zip`，然后运行：
 
 ```sh
-unzip Podpost-0.4.0.zip
-orca plugin install ./Podpost-0.4.0
+unzip Podpost-0.4.1.zip
+orca plugin install ./Podpost-0.4.1
 ```
 
 打开 Orca 中的 **Podpost**，填入服务端地址并用邀请码注册登录：
-- **本机 MCP 零配置自动安装**：插件自动释放零依赖 MCP 运行时到 `~/.podpost/mcp/` 并为已检测到的本机 Agent 幂等注册；
+- **本机外部 Agent 注册默认关闭**，从 0.4.0 升级也需要重新授权。在 **设置 → MCP** 点击「立即同步」或打开自动同步开关，核对运行时目录、账号文件和 Agent 配置文件的实际路径。确认后才会向 `~/.podpost/mcp/` 安装运行时并注册。
+- **卸载插件前**，在 **设置 → MCP** 点击「卸载本机托管」，可移除托管的外部 Agent 注册、运行时文件及导出的登录凭据。关闭自动同步后仍可清理旧版安装。
 - **远端主机一键同步**：在 **设置 → MCP** 中勾选已配对远端服务器，核对账号预览后点击授权即可同步安装并随版本升级；
 - **中英双语界面**：随时可在 **设置** 中切换 `中文 / English`。
 
@@ -264,7 +265,7 @@ flowchart LR
 ```
 
 <details>
-<summary><strong>展开查看全部 11 个内置 MCP 工具</strong>（已内置于 <code>Podpost-0.4.0.zip</code>，共享源码位于 <code>agent/</code>）</summary>
+<summary><strong>展开查看全部 11 个内置 MCP 工具</strong>（已内置于 <code>Podpost-0.4.1.zip</code>，共享源码位于 <code>agent/</code>）</summary>
 
 <br />
 
@@ -296,7 +297,7 @@ flowchart LR
 | [自托管部署指南](docs/self-hosting.md) | Docker Compose 部署、HTTPS 与无缓冲 SSE 反代、升级与备份 |
 | [群聊与 Bot 协议](docs/groups-protocol.md) | 房间生命周期、Bot `@` 触发、CAS 租约、审批控制与附件权限 |
 | [Hindsight 集成文档](docs/hindsight-integration.md) | 原生上游 `vectorize-io/hindsight` REST API 映射与配置 |
-| [内置 MCP 协议](docs/bundled-mcp-protocol.md) | 自动安装、远端主机同步、凭据读写与 Agent 注册机制 |
+| [内置 MCP 协议](docs/bundled-mcp-protocol.md) | 授权安装、远端主机同步、凭据读写与 Agent 注册机制 |
 | [Agent 源码与 CLI](agent/README.md) | 直接从 `agent/` 源码运行或测试 11 工具 MCP 与 CLI |
 | [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md) | 本地开发、全量测试套件、权限模型与漏洞反馈 |
 

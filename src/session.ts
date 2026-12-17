@@ -86,7 +86,8 @@ export class SessionService {
         if (username && token && config?.serverUrl) {
           await this.deps.account.write({ owner: username, url: config.serverUrl, backend: config.backend, token }, current)
         }
-        else this.deps.account.clear()
+        // An explicit logout or account switch clears the exported credential.
+        // Restoring a signed-out profile must not touch a previous installation.
       } catch {
         error = '内置 MCP 账号同步失败，请检查 ~/.podpost/plugin-account 的所有者和访问权限。'
       }

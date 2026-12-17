@@ -244,7 +244,7 @@ export function installerRuntime(load: typeof loadBuiltin, files: readonly strin
     platform = process.platform): McpNode | undefined {
     const windows = platform === 'win32'
     const search = windows ? path.win32 : path.posix
-    const excluded = ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH']
+    const excluded = ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH', 'NODE_COMPILE_CACHE', 'NODE_V8_COVERAGE']
     const clean = windows ? windowsPaths.environment(env, excluded) : { ...env }
     for (const name of excluded) delete clean[name]
     const candidates = electron ? [] : [exec]

@@ -10,7 +10,7 @@ curl -fsS http://localhost:8177/api/health
 docker compose exec podpost node /app/server/index.js invite --note "alice"
 ```
 
-Give teammates the server URL and an invite. They install the Orca client from `Podpost-0.4.0.zip`, which includes the Agent MCP runtime. [Desktop installation](../README.md)
+Give teammates the server URL and an invite. They install the Orca client from `Podpost-0.4.1.zip`, which includes the Agent MCP runtime. [Desktop installation](../README.md)
 
 Each invite can register one account. Set up HTTPS for team access, pass authentication headers, disable buffering on the SSE route and allow long-lived HTTP connections. Existing users sign in with their username and password. The alternate entry point `docker compose --project-directory . -f server/docker-compose.yml up -d` uses the same root project and volume with Compose 2.20+. Keep using the same project name and volume when upgrading.
 

@@ -56,8 +56,9 @@ function botCli(dir, args) {
   else if (key === 'environment list') result = { environments: [{ name: remote.environment }] }
   else if (key === 'bot list') result = { bots: (args.includes('--environment') ? env.remoteBots : env.localBots).map(name => ({ name, agent: 'codex' })) }
   else if (key === 'bot chats') result = { chats: [] }
+  else if (key === 'agent installed') result = { agents: [] }
   else if (key === 'repo list') result = { repos: [] }
-  else if (key === 'worktree ps' || key === 'worktree list') result = { worktrees: [{ id: 'folder:' + dir, path: dir, workspaceKind: 'folder' }] }
+  else if (key === 'worktree ps' || key === 'worktree list') result = { worktrees: [{ id: 'folder:' + dir, path: dir, hostId: 'local', workspaceKind: 'folder' }] }
   else if (key === 'terminal create') result = { terminal: { handle: env.handle } }
   else if (key === 'terminal list') result = { terminals: [{ handle: env.handle, connected: true }] }
   else if (key === 'orchestration run-current' || key === 'orchestration run-create') result = { runId: env.run, objective: 'Podpost 交接回信' }
@@ -212,6 +213,8 @@ class Device {
       await this.request('session.login', { url: this.lab.url, username: this.owner, password })
     }
     await until(this.name + ' SSE connected', () => this.desk.ws === 'connected')
+    const preview = await this.request('mcp.localPreview', { mode: 'once' })
+    await this.request('mcp.syncLocal', { consentId: preview.consentId })
     await until(this.name + ' Worker wrote private MCP profile', () => {
       const file = join(this.accountHome, 'plugin-account', 'account.json')
       if (!existsSync(file)) return false

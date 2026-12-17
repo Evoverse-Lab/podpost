@@ -151,7 +151,7 @@ export type AgentSetupInfo = {
 }
 
 export type McpEntryKind = 'agent' | 'bot'
-export type McpEntryState = 'managed' | 'existing' | 'inherited' | 'manual' | 'conflict' | 'failed'
+export type McpEntryState = 'needs_consent' | 'managed' | 'existing' | 'inherited' | 'manual' | 'conflict' | 'failed'
 export type McpEntryStatus = {
   id: string
   kind: McpEntryKind
@@ -188,7 +188,16 @@ export type McpTargetStatus = {
   error?: { code: string; message: string }
 }
 
-/** Short-lived authorization for the exact remote operation shown in the preview. */
+/** Paths offered to the user before a local install or automatic sync. */
+export type McpLocalPreview = {
+  homePrefix: string
+  consentId: string
+  mode: 'once' | 'auto'
+  runtimePath: string
+  accountPath: string
+  configPaths: string[]
+}
+
 export type McpRemotePreview = {
   consentId: string
   environmentId: string
@@ -272,7 +281,7 @@ export type KbMemory = {
   memoryUnitCount?: number
 }
 
-/** A folder workspace that can host the identity terminal. */
+/** A local workspace that can host the identity terminal. */
 export type OrcaIdentityInfo = {
   /** Selector accepted by `--worktree`, e.g. 'id:folder:<id>'. */
   selector: string
@@ -660,8 +669,9 @@ declare module 'orca' {
     /** What an agent operator calls Podpost with: backend, URL, agent and host, never the token. */
     'agent.info': { output: AgentSetupInfo }
     'mcp.status': { input: { refresh?: boolean }; output: McpState }
-    'mcp.syncLocal': { input: { force?: boolean }; output: McpState }
-    'mcp.setAutoInstall': { input: { enabled: boolean }; output: McpState }
+    'mcp.localPreview': { input: { mode: 'once' | 'auto' }; output: McpLocalPreview }
+    'mcp.syncLocal': { input: { consentId: string }; output: McpState }
+    'mcp.setAutoInstall': { input: { enabled: boolean; consentId?: string }; output: McpState }
     'mcp.uninstallLocal': { input: undefined; output: McpState }
     'mcp.remotePreview': { input: { environmentId: string; sshAlias?: string; mode: 'once' | 'auto' }; output: McpRemotePreview }
     'mcp.syncRemote': { input: { environmentId: string; sshAlias?: string; consentId: string }; output: McpState }

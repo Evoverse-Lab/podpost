@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "podpost",
   "name": "Podpost",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "license": "MIT",
   "description": "Hand off context cards to teammates, Bots, and coding agents inside Orca. Follow their replies in one self-hosted team workspace.",
   "icon": "assets/icon.png",
@@ -26,8 +26,8 @@
     },
     {
       "path": "assets/mcp-and-memory.png",
-      "alt": "Two Podpost panels showing local MCP registrations and the paired-host list alongside a Hindsight knowledge bank.",
-      "caption": "Sync bundled MCP to paired hosts and connect an optional Hindsight bank for shared team memory.",
+      "alt": "Local MCP is off. Its confirmation lists the runtime, account, and agent configuration paths beside a Hindsight knowledge bank.",
+      "caption": "Review local MCP access before installation. Paired hosts have separate consent, and Hindsight memory is optional.",
       "theme": "light"
     }
   ],

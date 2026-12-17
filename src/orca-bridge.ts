@@ -4,7 +4,7 @@
 // mailbox. See docs/orca-bridge-probe.md (ctx-orca-bridge) for the probed command shapes.
 import { spawn, type SpawnOptionsWithStdioTuple } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { posix, win32, join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -396,62 +396,98 @@ async function withTempFile<T>(content: string, use: (path: string) => Promise<T
 
 export type KeyValueStore = { get(key: string): Promise<unknown>; set(key: string, value: JsonValue): Promise<void> }
 
-/** One folder workspace row, from either `worktree list` or `worktree ps`; repos and
- *  worktrees are not candidates. */
-function folderCandidate(raw: Rec): OrcaIdentityInfo | null {
-  const id = str(raw.worktreeId) || str(raw.id)
-  if (!id) return null
-  const kind = str(raw.workspaceKind) || str(raw.kind)
-  const path = str(raw.path)
-  const botHome = raw.botHome === true
-  if (!botHome && kind !== 'folder' && !(kind === '' && path !== '' && str(raw.repoId) === '')) return null
-  return {
-    selector: `id:${id}`,
-    name: str(raw.displayName) || str(raw.name) || path.split('/').pop() || id,
-    botHome
-  }
+/** CLI list/ps can include SSH and paired runtimes alongside local workspaces. */
+function localRow(raw: Rec): boolean {
+  const hosts = [raw.hostId, raw.host, rec(raw.environment)?.id, raw.environment]
+    .filter((host): host is string => typeof host === 'string' && host !== '')
+  return hosts.length > 0 && hosts.every(host => host === 'local')
 }
 
-/** Picks the identity terminal's workspace on this machine: a bot home when one exists, else
- *  the first folder workspace. The choice is remembered, and re-found when it disappears. */
+type IdentityCandidate = OrcaIdentityInfo & { priority: number }
+
 export class IdentityPicker {
   private cache: { at: number; items: OrcaIdentityInfo[] } | null = null
+  private reading: Promise<OrcaIdentityInfo[]> | null = null
+  private preparing: Promise<void> | null = null
 
   constructor(
     private readonly cli: OrcaCli,
     private readonly storage: KeyValueStore,
     private readonly log: (message: string) => void,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    private readonly profileHome = homedir()
   ) {}
 
-  /** Every folder workspace, bot homes first, then by name and selector (stable). */
   async list(refresh = false): Promise<OrcaIdentityInfo[]> {
     if (!refresh && this.cache && this.now() - this.cache.at < 60_000) return this.cache.items
-    const [ps, listed] = await Promise.all([
+    this.reading ??= this.read().finally(() => { this.reading = null })
+    return this.reading
+  }
+
+  private async read(): Promise<OrcaIdentityInfo[]> {
+    const [ps, listed, projects] = await Promise.all([
       this.attempt(['worktree', 'ps']),
-      this.attempt(['worktree', 'list', '--limit', '500'])
+      this.attempt(['worktree', 'list', '--limit', '500']),
+      this.attempt(['repo', 'list'])
     ])
-    const items = new Map<string, OrcaIdentityInfo>()
-    for (const raw of recs(listed?.worktrees)) {
-      const item = folderCandidate(raw)
-      if (item) items.set(item.selector, item)
+    // A registered folder can look exactly like a Git worktree in both workspace lists.
+    const folders = new Set(recs(projects?.repos).filter(repo => repo.kind === 'folder').map(repo => str(repo.id)))
+    const rows = new Map<string, Rec>()
+    for (const raw of [...recs(listed?.worktrees), ...recs(ps?.worktrees)]) {
+      const id = str(raw.worktreeId) || str(raw.id)
+      if (id && localRow(raw)) rows.set(id, { ...rows.get(id), ...raw })
     }
-    for (const raw of recs(ps?.worktrees)) {
-      const item = folderCandidate(raw)
-      if (!item) continue
-      const known = items.get(item.selector)
-      if (known) known.botHome = known.botHome || item.botHome
-      else items.set(item.selector, item)
+    const items: IdentityCandidate[] = []
+    for (const [id, raw] of rows) {
+      if (raw.isArchived === true || raw.isBare === true || rec(raw.git)?.isBare === true) continue
+      const kind = str(raw.workspaceKind) || str(raw.kind)
+      const repo = str(raw.repoId)
+      const path = str(raw.path)
+      const botHome = raw.botHome === true
+      const folder = kind === 'folder' || kind === 'folder-workspace' || folders.has(repo) ||
+        id.startsWith('folder:') || (!kind && !repo && !!path)
+      const git = kind === 'git' || kind === 'worktree' || (!kind && !!repo && !!path)
+      if (!botHome && !folder && !git) continue
+      items.push({
+        selector: `id:${id}`,
+        name: str(raw.displayName) || str(raw.name) || win32.basename(path) || id,
+        botHome,
+        priority: botHome ? 0 : folder ? 1 : 2
+      })
     }
-    const sorted = [...items.values()].sort((a, b) =>
-      Number(b.botHome) - Number(a.botHome) || a.name.localeCompare(b.name) || a.selector.localeCompare(b.selector))
+    // With zero local workspaces Orca lists local under hostScope.omittedHostIds.
+    if (!items.length && [ps, listed].some(doc => !Array.isArray(doc?.worktrees) || doc.truncated === true)) {
+      throw new OrcaBridgeError('workspace_discovery_failed', '未能完整读取本机工作区，请检查 Orca 连接后重试')
+    }
+    items.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name) || a.selector.localeCompare(b.selector))
+    const sorted = items.map(({ priority, ...item }) => item)
     this.cache = { at: this.now(), items: sorted }
     return sorted
   }
 
-  /** The saved selector while it still exists; otherwise a bot home, then any folder. */
-  async current(): Promise<OrcaIdentityInfo | null> {
-    const items = await this.list()
+  /** Only an explicit handoff may register a workspace for its local reply terminal. */
+  async prepareSubmission(): Promise<void> {
+    if (await this.current()) return
+    this.preparing ??= this.registerIfEmpty().finally(() => { this.preparing = null })
+    return this.preparing
+  }
+
+  private async registerIfEmpty(): Promise<void> {
+    if (await this.current(true)) return
+    const path = join(this.profileHome, '.podpost', 'Podpost 本地回执')
+    await mkdir(path, { recursive: true, mode: 0o700 })
+    // Orca deduplicates repo add by path. Re-read even on failure (e.g. a lost reply).
+    let failure: unknown
+    try {
+      await this.cli.run(['repo', 'add', '--kind', 'folder', '--path', path])
+    } catch (error) { failure = error }
+    if (await this.current(true)) return
+    throw failure ?? new OrcaBridgeError('no_identity_workspace', '已注册 Podpost 本地回执目录，但 Orca 尚未列出工作区，请重试')
+  }
+
+  /** Keep a valid saved selection, otherwise prefer a bot home, a folder, then Git. */
+  async current(refresh = false): Promise<OrcaIdentityInfo | null> {
+    const items = await this.list(refresh)
     const saved = str(await this.storage.get(IDENTITY_HOME_KEY))
     const chosen = items.find((item) => item.selector === saved) ?? items[0] ?? null
     if (chosen && chosen.selector !== saved) await this.storage.set(IDENTITY_HOME_KEY, chosen.selector)
@@ -462,7 +498,7 @@ export class IdentityPicker {
   async choose(selector: string): Promise<OrcaIdentityInfo> {
     const items = await this.list(true)
     const chosen = items.find((item) => item.selector === selector)
-    if (!chosen) throw new OrcaBridgeError('invalid_params', '该工作区不存在或不是 folder 工作区')
+    if (!chosen) throw new OrcaBridgeError('invalid_params', '该工作区不在可用的本机工作区列表中')
     await this.storage.set(IDENTITY_HOME_KEY, chosen.selector)
     return chosen
   }
@@ -542,7 +578,7 @@ export class OrcaIdentity {
 
   private async ensure(): Promise<string> {
     const home = await this.home()
-    if (!home) throw new OrcaBridgeError('no_identity_workspace', '本机还没有 Orca bot 或 folder 工作区，身份终端无法创建')
+    if (!home) throw new OrcaBridgeError('no_identity_workspace', '本机尚无可用回信工作区，请先手动提交一次交接或打开本地工作区')
     const saved = str(await this.storage.get(IDENTITY_KEY))
     if (saved && (await this.alive(saved, home))) return saved
     const created = await this.cli.run(['terminal', 'create', '--worktree', home, '--title', 'Podpost', '--keep-open'])
@@ -742,7 +778,7 @@ export type BridgeDeps = {
 
 export class OrcaBridge {
   readonly identity: OrcaIdentity
-  /** Folder workspaces that can host the identity terminal. */
+  /** Local workspaces that can host the identity terminal. */
   readonly homes: IdentityPicker
   readonly trees: OrcaTreeSource
   readonly store: HandoffStore
@@ -754,7 +790,7 @@ export class OrcaBridge {
 
   constructor(private readonly deps: BridgeDeps) {
     this.now = deps.now ?? Date.now
-    this.homes = new IdentityPicker(deps.cli, deps.storage, deps.log, this.now)
+    this.homes = new IdentityPicker(deps.cli, deps.storage, deps.log, this.now, deps.home)
     this.identity = new OrcaIdentity(deps.cli, deps.storage, async () => (await this.homes.current())?.selector ?? null)
     // The tree's `self` marker needs the identity workspace, which is chosen asynchronously;
     // it stays unmarked until the settings page or a handoff has picked one.
@@ -777,7 +813,7 @@ export class OrcaBridge {
       await this.binInfo()
       const home = await this.homes.current()
       if (!home) {
-        this.deps.log('orca identity: 本机还没有 Orca bot 或 folder 工作区')
+        this.deps.log('orca identity: 本机尚无可用回信工作区')
         return
       }
       await this.identity.handle()
@@ -800,18 +836,22 @@ export class OrcaBridge {
 
   /** Identity workspace and CLI path, for the settings page. */
   async settings(): Promise<OrcaSettings> {
-    const windowsCli = process.platform === 'win32' ? await this.binInfo() : undefined
-    const workspaces = await this.homes.list(true)
+    const resolved = await this.binInfo()
+    let discoveryError: string | undefined
+    const workspaces = await this.homes.list(true).catch(error => {
+      if (!(error instanceof OrcaBridgeError) || error.code !== 'workspace_discovery_failed') throw error
+      discoveryError = error.message
+      return []
+    })
     const saved = await this.savedHome()
     const chosen = workspaces.find((item) => item.selector === saved) ?? workspaces[0] ?? null
-    const resolved = windowsCli ?? await this.binInfo()
     return {
       identity: chosen,
+      ...(discoveryError && { error: discoveryError }),
       workspaces,
       cli: resolved.info,
       ...(resolved.skipped.length ? { skipped: resolved.skipped } : {}),
-      ...(resolved.manual ? { manual: resolved.manual } : {}),
-      ...(workspaces.length ? {} : { error: '本机还没有 Orca bot，交给 bot / 起 worker 不可用，终端直投和聊天不受影响。' })
+      ...(resolved.manual ? { manual: resolved.manual } : {})
     }
   }
 
@@ -940,7 +980,7 @@ export class OrcaBridge {
    *  turns one confirmation into two. */
   async canHandoff(): Promise<{ ok: boolean; reason?: string }> {
     try {
-      await this.identity.live()
+      if (await this.homes.current()) await this.identity.live()
       return { ok: true }
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) }
@@ -949,7 +989,8 @@ export class OrcaBridge {
 
   /** One send with a live identity handle; rebuilt once when Orca answers that no terminal on
    *  this Orca can receive the replies (the identity tab was closed since it was cached). */
-  private async withIdentity<T>(run: (from: string) => Promise<T>): Promise<T> {
+  private async withIdentity<T>(run: (from: string) => Promise<T>, provision = true): Promise<T> {
+    if (provision) await this.homes.prepareSubmission()
     const from = await this.identity.live()
     try {
       return await run(from)
@@ -978,7 +1019,7 @@ export class OrcaBridge {
           ['orchestration', 'send', '--from', from, '--to', `bot:${bot}`, '--type', 'handoff', ...chatArgs, '--subject', title, '--body-file', file, ...on],
           { remote: host.kind === 'remote' }
         )
-      })
+      }, !input.roomId)
     ).catch((error) => {
       // Name the target the person picked: a refused chat must never read as a new one.
       const why = error instanceof Error ? error.message : String(error)

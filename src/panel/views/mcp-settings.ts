@@ -8,6 +8,7 @@ import { inlineNotice } from './notice'
 import { button } from './participants'
 
 const entryStates = {
+  needs_consent: ['待授权', 'neutral'],
   managed: ['已托管', 'ok'], existing: ['已配置', 'neutral'], inherited: ['已继承', 'info'],
   manual: ['手工配置', 'neutral'], conflict: ['冲突', 'warn'], failed: ['失败', 'danger']
 } as const
@@ -44,7 +45,11 @@ export function mcpFact(name: string, text: string) {
 function toggle(label: string, checked: boolean, disabled: boolean, change: (value: boolean) => void, key = label, description?: string) {
   const input = h('input', { class: 'settings-switch', attrs: { type: 'checkbox', role: 'switch', checked, disabled,
     'aria-label': label, 'aria-describedby': description }, data: { focus: 'mcp-switch:' + key } })
-  input.addEventListener('change', () => change(input.checked))
+  input.addEventListener('change', () => {
+    const requested = input.checked
+    input.checked = checked
+    change(requested)
+  })
   return h('label', { class: 'mcp-switch-row' }, h('span', { text: label }), input)
 }
 
@@ -85,7 +90,7 @@ function entryRow(store: McpStore, target: McpTargetStatus, entry: McpEntryStatu
     enabled => void store.toggleBot(target, entry, enabled), target.environmentId + ':' + entry.id))
   if (entry.state === 'inherited' && isBot) row.append(h('p', { class: 'hint', text: t('已继承用户级 MCP，免重复配置。') }))
   const reason = mcpEntryFailure(entry.errorKind)
-  if (reason || entry.configPath) row.append(h('div', { class: 'mcp-instruction' },
+  if (reason || (entry.configPath && entry.state !== 'needs_consent')) row.append(h('div', { class: 'mcp-instruction' },
     reason ? h('p', { text: reason }) : null,
     entry.configPath ? h('code', { text: entry.configPath }) : null,
     !isBot && target.isLocal && (entry.state === 'failed' || entry.state === 'conflict')
@@ -105,6 +110,7 @@ function localSection(store: McpStore, local: McpTargetStatus, blocked: boolean)
   const entries = local.entries.filter(entry => entry.kind === 'agent')
   return h('section', { class: 'settings-card mcp-local' },
     h('h3', { text: t('本机自动安装') }),
+    h('p', { class: 'hint', text: t('默认关闭。首次写入前可核对运行时和 Agent 配置路径。') }),
     toggle(t('自动为本机 Agent 安装并同步 MCP'), store.state!.localAuto, disabled, value => void store.setLocalAuto(value)),
     h('dl', { class: 'settings-facts' }, mcpFact(t('内置版本'), local.bundledVersion),
       mcpFact(t('已安装版本'), local.installedVersion ?? t('尚未安装')), mcpFact('Node', local.node?.version ?? t('未找到可用 Node'))),

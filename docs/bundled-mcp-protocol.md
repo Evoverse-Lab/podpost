@@ -1,10 +1,10 @@
 # 内置 MCP 安装与远端同步契约
 
-此契约描述 Podpost 插件 Worker、设置页和发行包的接口。桌面插件与内置 MCP/CLI 的版本均为 `0.4.0`。
+此契约描述 Podpost 插件 Worker、设置页和发行包的接口。桌面插件与内置 MCP/CLI 的版本均为 `0.4.1`。
 
 ## 发行文件与原子安装
 
-插件发行包 `Podpost-0.4.0.zip` 从仓库的 `agent/` 目录复制以下 13 个运行文件。本机与授权远端从同一个 ZIP 安装这套文件。
+插件发行包 `Podpost-0.4.1.zip` 从仓库的 `agent/` 目录复制以下 13 个运行文件。本机与授权远端从同一个 ZIP 安装这套文件。
 
 ```text
 README.md
@@ -40,7 +40,7 @@ package.json
 
 - 固定启动器为 `~/.podpost/mcp/mcp.js`。Agent/Bot 注册使用 Node 绝对路径和目标主机上启动器的绝对路径。启动器读取一次 `current.json`，在该版本目录启动对应的 stdio `mcp.js`。stdout 保留给 MCP 协议。
 - 按每个 payload 文件的原始字节计算摘要，表示为 64 个小写十六进制字符。按白名单中相对路径的 ASCII 顺序生成清单，每行格式为 `<文件摘要><两个空格><相对路径><LF>`，路径分隔符为 `/`。对清单的 UTF-8 字节计算摘要，结果为目录名中的 `digest`。打包器与启动器共用[摘要实现](../agent/lib/release-manifest.js)。生成的 `version.json`、`current.json` 和固定启动器不参与 payload 摘要。
-- `version.json` 为 `{ "version": "0.4.0", "digest": "<清单摘要>", "files": { "<相对路径>": "<文件摘要>" } }`。`current.json` 为 `{ "version": "0.4.0", "digest": "<清单摘要>" }`。启动器以这两个字段还原单个版本目录，加载前核对元数据及目标路径边界。
+- `version.json` 为 `{ "version": "0.4.1", "digest": "<清单摘要>", "files": { "<相对路径>": "<文件摘要>" } }`。`current.json` 为 `{ "version": "0.4.1", "digest": "<清单摘要>" }`。启动器以这两个字段还原单个版本目录，加载前核对元数据及目标路径边界。
 - 在同一文件系统的私有 staging 目录完整验证 payload，提交版本目录后再用同目录临时文件原子替换 `current.json`。相同版本及摘要已激活且文件完整时跳过重复写盘。升级后新进程读取新版本，已运行的 MCP 需由客户端重连或重启。保留已运行实例可能引用的旧版本。
 - 成员账号保存在现有 `~/.podpost/plugin-account/account.json`，使用现有 `PluginAccount` 的原子写入与权限校验。macOS/Linux 上账号目录为 `0700`，文件为 `0600`。账号不在 payload 或版本目录内。
 
@@ -65,8 +65,9 @@ package.json
 | 请求 | 输入 | 返回与行为 |
 | --- | --- | --- |
 | `mcp.status` | `{ refresh?: boolean }` | `McpState`。默认读快照，主动刷新时只读探测、重新投影状态。 |
-| `mcp.syncLocal` | `{ force?: boolean }` | `McpState`。执行一次本机安装或修复。force 绕过缓存和短路，仍执行所有权核验。 |
-| `mcp.setAutoInstall` | `{ enabled: boolean }` | `McpState`。首次默认开启，开启时触发本机同步，关闭后暂停后台安装或修复。 |
+| `mcp.localPreview` | `{ mode }` | 只读预览运行时目录、账号文件和已检测到的 Agent 配置路径，发放与模式、会话绑定的短时一次性 consentId。 |
+| `mcp.syncLocal` | `{ consentId }` | 用户确认后，仅按 once 预览的范围执行一次同步。 |
+| `mcp.setAutoInstall` | `{ enabled, consentId? }` | 默认关闭。开启需 auto 预览的 consentId，授权的配置路径跨重启保留。旧版默认开启的状态不会迁移。 |
 | `mcp.uninstallLocal` | 无参数 | `McpState`。关闭本机自动安装，清除本机托管注册、payload 和插件生成的 MCP 账号文件。显式重新同步或开启自动安装时可恢复。 |
 | `mcp.remotePreview` | `{ environmentId: string; sshAlias?: string; mode: 'once' \| 'auto' }` | `McpRemotePreview`。只读识别主机与系统用户、列出拟注册和手工 Agent、显示是否会同步账号，并发放短时一次性 `consentId`。两组 Agent 数组使用 Orca Agent ID。 |
 | `mcp.syncRemote` | `{ environmentId: string; sshAlias?: string; consentId: string }` | `McpState`。消耗对应 `once` 预览，执行一次远端同步。 |
@@ -75,7 +76,7 @@ package.json
 | `mcp.retryRemoteClear` | `{ environmentId: string }` | `McpState`。重试目标已记录的清理意图。仅清账号的请求保留原有注册和程序。没有待办清理时返回当前状态。 |
 | `mcp.toggleBot` | `{ environmentId: string; botName: string; enabled: boolean }` | `McpState`。由用户明确为某 Bot 添加或移除自有 Podpost 工具，基于该目标已验证的安装与绑定执行；动作不下发成员账号或修改自动授权。先核对已有/继承工具，移除时核对所有权。 |
 
-`mcp.changed` 发完整 `McpState`，供设置页更新后台同步进度、版本、账号清理与错误状态。初次打开设置页用 `mcp.status` 取得快照。可恢复的目标问题以状态和已过滤的错误反馈，参数或授权不合法时拒绝请求。现有 IPC 和事件维持兼容。
+`mcp.changed` 发完整 `McpState`，供设置页更新后台同步进度、版本、账号清理与错误状态。初次打开设置页用 `mcp.status` 取得快照。可恢复的目标问题以状态和已过滤的错误反馈，参数或授权不合法时拒绝请求。本地写入请求需要此次预览的授权码。
 
 ## 远端授权与清理
 

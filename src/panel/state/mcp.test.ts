@@ -58,20 +58,26 @@ test('the MCP event replaces the full snapshot and wins over an older probe', as
 })
 
 test('local actions use the frozen inputs and uninstall waits for modal confirmation', async () => {
-  const { store, calls } = desk(() => ({ ...snapshot, localAuto: false, targets: [{ ...local, auto: false }, remote] }))
+  const { store, calls } = desk(({ name }) => name === 'mcp.localPreview'
+    ? { consentId: 'reviewed', mode: 'once', runtimePath: '/runtime', accountPath: '/account', configPaths: ['/codex/config.toml'] }
+    : { ...snapshot, localAuto: false, targets: [{ ...local, auto: false }, remote] })
   store.mcp.changed(snapshot)
   await store.mcp.setLocalAuto(false)
   assert.equal(store.mcp.state?.localAuto, false)
   await store.mcp.syncLocal()
+  assert.ok(store.s.dialog?.body.includes('/codex/config.toml'))
+  assert.ok(!calls.some(call => call.name === 'mcp.syncLocal'))
+  await store.ui.confirmDialog()
   store.mcp.askUninstallLocal()
   assert.equal(store.s.dialog?.confirmLabel, '确认卸载')
   store.ui.closeDialog()
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 3)
   store.mcp.askUninstallLocal()
   await store.ui.confirmDialog()
   assert.deepEqual(calls, [
     { name: 'mcp.setAutoInstall', input: { enabled: false } },
-    { name: 'mcp.syncLocal', input: { force: true } },
+    { name: 'mcp.localPreview', input: { mode: 'once' } },
+    { name: 'mcp.syncLocal', input: { consentId: 'reviewed' } },
     { name: 'mcp.uninstallLocal', input: undefined }
   ])
 })

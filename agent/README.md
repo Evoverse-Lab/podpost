@@ -4,7 +4,7 @@ The Orca plugin includes this Node.js 20+ CLI and stdio MCP runtime. Its eleven 
 
 ## Connect
 
-Install the extracted `Podpost-0.4.0.zip` directory in Orca and open the panel to register the bundled MCP with supported local Agents. In MCP settings, select a paired remote host and approve the account sync to install it there. Reconnect a running Agent after installation. For manual registration, use the absolute path to Node as the command and the expanded absolute path to `~/.podpost/mcp/mcp.js` as its sole argument.
+Install the extracted `Podpost-0.4.1.zip` directory in Orca and open Settings → MCP. Review the runtime, account and agent configuration paths, then approve a one-time sync or automatic updates. In MCP settings, select a paired remote host and approve the account sync to install it there. Reconnect a running Agent after installation. For manual registration, use the absolute path to Node as the command and the expanded absolute path to `~/.podpost/mcp/mcp.js` as its sole argument.
 
 For development or debugging, run the shared sources from the repository root.
 

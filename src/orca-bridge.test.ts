@@ -1,7 +1,9 @@
 // OrcaBridge over an injected spawn: no test touches the real orca CLI.
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { JsonValue } from 'orca/worker'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import {
   buildTree,
   OrcaBridge,
@@ -64,14 +66,14 @@ const HANDLE = 'term_identity'
 const HOME = 'id:folder:testhome'
 const identityRoutes = [
   on(is('terminal', 'list'), { terminals: [{ handle: HANDLE, connected: true }] }),
-  on(is('worktree', 'list'), { worktrees: [{ id: 'folder:testhome', workspaceKind: 'folder', displayName: 'Bots', path: '/bots' }] }),
-  on(is('worktree', 'ps'), { worktrees: [{ worktreeId: 'folder:testhome', workspaceKind: 'folder', botHome: true, path: '/bots' }] }),
+  on(is('worktree', 'list'), { worktrees: [{ id: 'folder:testhome', hostId: 'local', workspaceKind: 'folder', displayName: 'Bots', path: '/bots' }] }),
+  on(is('worktree', 'ps'), { worktrees: [{ worktreeId: 'folder:testhome', hostId: 'local', workspaceKind: 'folder', botHome: true, path: '/bots' }] }),
   on(is('orchestration', 'run-current'), { runId: 'run_podpost', objective: 'Podpost 交接回信' }),
   on(is('orchestration', 'run-create'), { runId: 'run_podpost' }),
   on(is('orchestration', 'run-use'), { runId: 'run_podpost' })
 ]
 
-function bridgeWith(routes: Route[], options: { now?: () => number; me?: string | null; probeOrca?: (bin: string) => Promise<{ ok: boolean; reason?: string }>; before?: Route[] } = {}) {
+function bridgeWith(routes: Route[], options: { home?: string; now?: () => number; me?: string | null; probeOrca?: (bin: string) => Promise<{ ok: boolean; reason?: string }>; before?: Route[] } = {}) {
   const fake = fakeCli(...(options.before ?? []), ...identityRoutes, ...routes)
   const storage = memoryStorage({ 'orca-identity': HANDLE })
   const changed: OrcaHandoff[] = []
@@ -79,6 +81,7 @@ function bridgeWith(routes: Route[], options: { now?: () => number; me?: string 
   const delivered: OrcaHandoff[] = []
   const bridge = new OrcaBridge({
     cli: fake.cli,
+    home: options.home,
     storage,
     log: () => {},
     me: () => (options.me === undefined ? 'me' : options.me),
@@ -743,30 +746,34 @@ test('bridge: only unfinished handoffs keep the heartbeat; a matching status eve
   t.bridge.stop()
 })
 
-test('identity picker: bot homes first, then folders, and the saved choice wins while it exists', async () => {
+test('identity picker: local homes, folders and Git worktrees in order, with saved choices preserved', async () => {
   const fake = fakeCli(
+    on(exact('repo', 'list'), { repos: [{ id: 'registered', kind: 'folder' }] }),
     on(exact('worktree', 'list', '--limit', '500'), {
       worktrees: [
-        { id: 'r1::/a', repoId: 'r1', displayName: 'repo-a', path: '/a' },
-        { id: 'folder:b', workspaceKind: 'folder', displayName: 'B folder', path: '/b' },
-        { id: 'folder:a', workspaceKind: 'folder', displayName: 'A folder', path: '/a2' }
+        { hostId: 'local', id: 'r1::/a', repoId: 'r1', displayName: 'repo-a', path: '/a' },
+        { hostId: 'local', id: 'folder:b', workspaceKind: 'folder', displayName: 'B folder', path: '/b' },
+        { hostId: 'local', id: 'registered::/d', repoId: 'registered', path: '/d', displayName: 'D folder' },
+        { hostId: 'local', id: 'archived', workspaceKind: 'git', isArchived: true },
+        { hostId: 'local', id: 'bare', workspaceKind: 'git', isBare: true }
       ]
     }),
     on(exact('worktree', 'ps'), {
       worktrees: [
-        { worktreeId: 'folder:z', workspaceKind: 'folder', botHome: true, displayName: 'Z home', path: '/z' },
-        { worktreeId: 'folder:a', workspaceKind: 'folder', displayName: 'A folder', path: '/a2' }
+        { hostId: 'local', worktreeId: 'folder:z', workspaceKind: 'folder', botHome: true, displayName: 'Z home', path: '/z' },
+        { hostId: 'local', worktreeId: 'plain-a', workspaceKind: 'folder-workspace', displayName: 'A folder', path: '/a2' }
       ]
     })
   )
   const storage = memoryStorage()
   const picker = new IdentityPicker(fake.cli, storage, () => {})
   const items = await picker.list()
-  // Repos are not candidates; the bot home sorts first, then folders by name.
   assert.deepEqual(items.map((item) => [item.selector, item.botHome]), [
     ['id:folder:z', true],
-    ['id:folder:a', false],
-    ['id:folder:b', false]
+    ['id:plain-a', false],
+    ['id:folder:b', false],
+    ['id:registered::/d', false],
+    ['id:r1::/a', false]
   ])
   assert.equal(storage.data['orca-identity-home'], undefined, 'listing stores nothing')
   assert.equal((await picker.current())?.selector, 'id:folder:z')
@@ -788,6 +795,79 @@ test('identity picker: no bot and no folder workspace yields null instead of thr
   )
   const picker = new IdentityPicker(fake.cli, memoryStorage(), () => {})
   assert.equal(await picker.current(), null)
+})
+
+test('remote result-card handoff provisions one local receipt folder, only on submission', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'podpost-receipt-'))
+  const path = join(home, '.podpost', 'Podpost 本地回执')
+  const remote = { hostId: 'runtime:jetson', workspaceKind: 'folder-workspace', botHome: true }
+  const local = { hostId: 'local', id: 'receipt::' + path, repoId: 'receipt', path }
+  let registered = false
+  let terminal = false
+  const t = bridgeWith([], { home, before: [
+    args => {
+      if (is('worktree', 'list')(args)) return ok({
+        hostScope: { omittedHostIds: registered ? [] : ['local'] },
+        worktrees: [{ ...remote, id: 'remote' }, ...(registered ? [local] : [])]
+      })
+    },
+    on(is('worktree', 'ps'), { worktrees: [{ ...remote, worktreeId: 'remote' }] }),
+    on(is('repo', 'list'), { repos: [] }),
+    args => {
+      if (!exact('repo', 'add', '--kind', 'folder', '--path', path)(args)) return
+      registered = true
+      return ok({})
+    },
+    args => is('terminal', 'list')(args) ? ok({ terminals: terminal ? [{ handle: HANDLE }] : [] }) : undefined,
+    args => {
+      if (!is('terminal', 'create', '--worktree', 'id:' + local.id)(args)) return
+      terminal = true
+      return ok({ terminal: { handle: HANDLE } })
+    },
+    on(is('bot', 'chats'), { chats: [] }),
+    on(is('orchestration', 'send'), { messageId: 'receipt' })
+  ] })
+  try {
+    t.bridge.start()
+    assert.equal((await t.bridge.settings()).identity, null)
+    assert.deepEqual(await t.bridge.canHandoff(), { ok: true })
+    const input = { bot: 'daily', host: { kind: 'remote' as const, environment: 'remote-a' },
+      threadId: 'alice', mode: 'process' as const, autoSend: true,
+      card: { title: 'Re: 大地图同步', content: '抽地失败已复现', tags: ['agent-result', 'orca-bot'] } }
+    await assert.rejects(t.bridge.handoffBot({ ...input, roomId: 'room' }), codeIs('no_identity_workspace'))
+    await assert.rejects(stat(path), (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT')
+    await Promise.all([t.bridge.homes.prepareSubmission(), t.bridge.handoffBot(input)])
+    assert.ok((await stat(path)).isDirectory())
+    assert.equal(t.calls.filter(is('repo', 'add')).length, 1)
+    assert.equal(t.calls.filter(is('terminal', 'create')).length, 1)
+    const [sent] = t.calls.filter(is('orchestration', 'send'))
+    assert.ok(sent?.includes('--from') && sent[sent.indexOf('--from') + 1] === HANDLE)
+    assert.deepEqual(sent?.slice(-2), ['--on', 'remote-a'])
+    assert.deepEqual(sent?.slice(sent.indexOf('--chat'), sent.indexOf('--chat') + 2), ['--chat', 'new'])
+    assert.equal((await t.bridge.handoffs())[0]?.autoSend, true)
+  } finally {
+    t.bridge.stop()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('submission rechecks a cached empty inventory and never registers on a failed discovery', async () => {
+  let available = false
+  const fake = fakeCli(on(is('worktree', 'ps'), { worktrees: [] }), args => {
+    if (!is('worktree', 'list')(args)) return
+    if (!available) return ok({ worktrees: [] })
+    return ok({ worktrees: [{ id: 'git', workspaceKind: 'git', hostId: 'local' }] })
+  })
+  const picker = new IdentityPicker(fake.cli, memoryStorage(), () => {})
+  assert.equal(await picker.current(), null)
+  available = true
+  await picker.prepareSubmission()
+  assert.equal((await picker.current())?.selector, 'id:git')
+  assert.equal(fake.calls.filter(is('repo', 'add')).length, 0)
+
+  const offline = fakeCli(on(is('worktree', 'ps'), { worktrees: [] }))
+  await assert.rejects(new IdentityPicker(offline.cli, memoryStorage(), () => {}).prepareSubmission(), codeIs('workspace_discovery_failed'))
+  assert.equal(offline.calls.filter(is('repo', 'add')).length, 0)
 })
 
 test('bridge settings: the chosen workspace is reported, a CLI path is saved and applied', async () => {

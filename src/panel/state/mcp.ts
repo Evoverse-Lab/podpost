@@ -1,6 +1,6 @@
 import { t } from '../i18n'
 import type { PluginRequestInput } from 'orca'
-import type { McpEntryStatus, McpRemotePreview, McpState, McpTargetStatus } from '../../protocol'
+import type { McpEntryStatus, McpLocalPreview, McpRemotePreview, McpState, McpTargetStatus } from '../../protocol'
 import { problem } from '../bridge'
 import type { DeskState } from './core'
 
@@ -122,11 +122,36 @@ export class McpStore {
 
   setLocalAuto(enabled: boolean) {
     const local = this.local
-    if (local) return this.mutate(local, 'mcp.setAutoInstall', { enabled })
+    if (enabled) return this.authorizeLocal('auto')
+    if (local) return this.mutate(local, 'mcp.setAutoInstall', { enabled: false })
   }
   syncLocal() {
-    const local = this.local
-    if (local) return this.mutate(local, 'mcp.syncLocal', { force: true })
+    return this.authorizeLocal('once')
+  }
+
+  private async authorizeLocal(mode: Mode) {
+    const local = this.local, epoch = this.accountEpoch
+    if (!local || this.targetBusy(local) || this.core.s.settingsBusy) return
+    try {
+      const preview = await this.core.request<McpLocalPreview>('mcp.localPreview', { mode }, 30000)
+      if (epoch !== this.accountEpoch) return
+      const paths = [preview.runtimePath, preview.accountPath, ...preview.configPaths].map(path =>
+        preview.homePrefix && path.startsWith(preview.homePrefix) ? '~' + path.slice(preview.homePrefix.length - 1) : path)
+      this.core.ui.ask({
+        title: t('授权本机 MCP'),
+        body: t('Podpost 将在以下位置安装运行时、同步当前登录凭据并注册已检测到的 Agent。') + '\n\n' + paths.join('\n'),
+        note: mode === 'auto' ? t('开启后，在以后启动时自动同步已授权的配置路径。') : t('此次授权仅用于本次同步。'),
+        confirmLabel: mode === 'auto' ? t('确认开启自动同步') : t('确认本次同步'),
+        run: async () => {
+          if (epoch !== this.accountEpoch) return
+          const consentId = preview.consentId
+          if (mode === 'once') await this.mutate(local, 'mcp.syncLocal', { consentId })
+          else await this.mutate(local, 'mcp.setAutoInstall', { enabled: true, consentId })
+        }
+      })
+    } catch (error) {
+      if (epoch === this.accountEpoch) { this.errors.set('local', problem(error)); this.draw() }
+    }
   }
   askUninstallLocal() {
     const local = this.local

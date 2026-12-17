@@ -57,7 +57,7 @@ function installBridge(theme, catalogs, showcase = false, locale = 'zh', compact
   }] })
   botNode.projects.push(project(example('本机工作区', 'Local Workspace'), botNode.host))
   let work = { drafts: [], tasks: [] }
-  const mcpLocal = { environmentId: 'local', name: '本机', isLocal: true, auto: true, bundledVersion: '0.4.0', installedVersion: '0.4.0',
+  const mcpLocal = { environmentId: 'local', name: '本机', isLocal: true, auto: true, bundledVersion: '0.4.1', installedVersion: '0.4.1',
     restartHint: 'restart', node: { path: '/example/tools/node/bin/node', version: 'v22.15.0' }, state: 'ready', account: 'synced',
     entries: [
       { id: 'codex', kind: 'agent', label: 'Codex', state: 'managed', managedByPodpost: true },
@@ -68,9 +68,9 @@ function installBridge(theme, catalogs, showcase = false, locale = 'zh', compact
       { id: 'Index', kind: 'bot', label: 'Index', state: 'manual', canToggle: true, managedByPodpost: false }
     ] }
   const mcpRemote = { environmentId: 'host-docs', name: 'dev-linux-a', sshAlias: 'dev-linux-a', isLocal: false, auto: false,
-    bundledVersion: '0.4.0', state: 'needs_consent', account: 'absent', entries: [] }
+    bundledVersion: '0.4.1', state: 'needs_consent', account: 'absent', entries: [] }
   const mcpOther = { ...mcpRemote, environmentId: 'host-build', name: 'gpu-node-b', sshAlias: 'gpu-node-b' }
-  const mcpState = { bundledVersion: '0.4.0', launcherPath: '~/.podpost/mcp/mcp.js', localAuto: true,
+  const mcpState = { bundledVersion: '0.4.1', launcherPath: '~/.podpost/mcp/mcp.js', localAuto: true,
     targets: [mcpLocal, mcpRemote, mcpOther] }
   if (showcase) {
     mcpLocal.entries = [
@@ -80,6 +80,13 @@ function installBridge(theme, catalogs, showcase = false, locale = 'zh', compact
     mcpState.targets = [mcpLocal, mcpRemote]
   }
   if (compact) {
+    mcpLocal.auto = mcpState.localAuto = false
+    mcpLocal.account = 'absent'
+    delete mcpLocal.installedVersion
+    for (const entry of mcpLocal.entries.filter(entry => entry.kind === 'agent')) {
+      entry.state = 'needs_consent'
+      delete entry.managedByPodpost
+    }
     delete mcpLocal.restartHint
     mcpState.targets = [mcpLocal]
   }
@@ -331,6 +338,8 @@ function installBridge(theme, catalogs, showcase = false, locale = 'zh', compact
       if ((name.startsWith('kb.') || name.endsWith('Archive')) && !hindsight.configured) throw Error('尚未配置 Hindsight')
       switch (name) {
         case 'mcp.status': return mcpReply()
+        case 'mcp.localPreview': return { consentId: input.mode, mode: input.mode, runtimePath: '~/.podpost/mcp',
+          accountPath: '~/.podpost/plugin-account/account.json', configPaths: ['~/.claude.json', '~/.codex/config.toml'] }
         case 'mcp.setAutoInstall': mcpLocal.auto = mcpState.localAuto = input.enabled; return mcpReply()
         case 'mcp.syncLocal':
           mcpLocal.installedVersion = mcpState.bundledVersion
@@ -659,7 +668,7 @@ for (const theme of ['light', 'dark']) test('MCP remote authorization in an ifra
     await frame.click(remoteSwitch)
     await confirm()
     await switchPixels(frame, remoteSwitch, true)
-    assert.deepEqual(await target(), { auto: true, account: 'synced', installedVersion: '0.4.0' })
+    assert.deepEqual(await target(), { auto: true, account: 'synced', installedVersion: '0.4.1' })
     await capture('on')
 
     await legacy()
@@ -693,7 +702,7 @@ for (const theme of ['light', 'dark']) test('MCP remote authorization in an ifra
     await confirm()
     await frame.waitForSelector(authorization, { hidden: true })
     await switchPixels(frame, remoteSwitch, true)
-    assert.deepEqual(await target(), { auto: true, account: 'synced', installedVersion: '0.4.0' })
+    assert.deepEqual(await target(), { auto: true, account: 'synced', installedVersion: '0.4.1' })
     assert.deepEqual(errors, [])
   } catch (error) {
     if (errors.length) throw new Error(errors.join('\n'), { cause: error })
@@ -1346,10 +1355,13 @@ for (const width of widths) for (const theme of ['light', 'dark']) test(width + 
     await last('mcp.uninstallLocal')
     await expectText('尚未安装')
     await click('立即同步', '.mcp-local button')
-    assert.deepEqual(await last('mcp.syncLocal'), { force: true })
-    await page.waitForFunction(() => app.store.mcp.local?.installedVersion === '0.4.0')
+    await expectText('~/.codex/config.toml', '[role=dialog]')
+    await click('确认本次同步', '[role=dialog] button')
+    assert.deepEqual(await last('mcp.syncLocal'), { consentId: 'once' })
+    await page.waitForFunction(() => app.store.mcp.local?.installedVersion === '0.4.1')
     await box('自动为本机 Agent 安装并同步 MCP')
-    assert.deepEqual(await last('mcp.setAutoInstall'), { enabled: true })
+    await click('确认开启自动同步', '[role=dialog] button')
+    assert.deepEqual(await last('mcp.setAutoInstall'), { enabled: true, consentId: 'auto' })
     await switchPixels(page, '.mcp-local input[role="switch"]', true)
 
     const remote = '[data-mcp-remote=host-docs]'
@@ -1407,7 +1419,7 @@ for (const width of widths) for (const theme of ['light', 'dark']) test(width + 
     await remoteClick('重试清除账号')
     assert.deepEqual(await last('mcp.retryRemoteClear'), { environmentId: 'host-docs' })
     assert.equal(await page.evaluate(() => calls.some(call => call.name === 'mcp.removeRemote')), false)
-    assert.equal(await page.evaluate(() => app.store.mcp.remotes.find(target => target.environmentId === 'host-docs').installedVersion), '0.4.0')
+    assert.equal(await page.evaluate(() => app.store.mcp.remotes.find(target => target.environmentId === 'host-docs').installedVersion), '0.4.1')
     await switchPixels(page, remoteAuto, false)
     await remoteClick('移除远端安装')
     assert.equal(await page.evaluate(() => calls.some(call => call.name === 'mcp.removeRemote')), false)
@@ -1795,7 +1807,8 @@ async function localizedFlow({ width, theme, locale, directory }) {
     assert.deepEqual(await tabs(), label(['消息', '通讯录', '知识库', '设置'], ['Messages', 'Contacts', 'Knowledge', 'Settings']))
     await check('Hindsight settings')
     await click(label('Agent 与内置 MCP', 'Local & Paired Remote MCP'))
-    await page.waitForSelector('.mcp-local .mcp-tool-count')
+    await page.waitForSelector(compact ? '.mcp-local input[role=switch]' : '.mcp-local .mcp-tool-count')
+    if (compact) assert.equal(await page.$eval('.mcp-local input[role=switch]', node => node.checked), false)
     if (compact) {
       assert.equal(await page.$$('.mcp-local .mcp-entry .agent-icon').then(icons => icons.length), 5)
       await page.$eval('.mcp-remotes', card => card.scrollIntoView({ block: 'nearest' }))

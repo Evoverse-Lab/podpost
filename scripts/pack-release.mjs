@@ -34,7 +34,7 @@ function sourceFiles(source, commit) {
     return /^src\/(?:[\w-]+\/)*[\w-]+\.ts$/.test(name) &&
       !/(?:^|\/)(?:tests?|__tests__|fixtures|verification|node_modules)\//.test(name)
   }
-  const required = [...legal, ...images, 'orca-plugin.json', 'src/mcp-release.cjs', ...agentPaths,
+  const required = [...legal, ...images, 'orca-plugin.json', 'src/mcp-release.cjs', 'src/mcp-ssh.cjs', ...agentPaths,
     'src/windows-cli.ts', 'src/panel/i18n.ts', 'src/panel/i18n-en.ts', 'src/panel/views/language.ts']
   if (revision) {
     const entries = new Map()

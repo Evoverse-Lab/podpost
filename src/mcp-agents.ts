@@ -256,7 +256,16 @@ export function agentRuntime(load: typeof loadBuiltin, io: Installer, platform =
       }
     }
 
-    return { reconcile, uninstall }
+    // Listing candidates must never run a coding-agent CLI: even list commands can create a profile.
+    function preview(agents: OrcaInstalledAgent[]): McpEntryStatus[] {
+      return agents.map(({ id, name: label }) => {
+        const entry = { id, label, kind: 'agent' as const, state: 'manual' as const }
+        if (!supported(id)) return { ...entry, manualHint: manual(id) }
+        try { return { ...entry, state: 'needs_consent', configPath: targetPath(family(id)) } }
+        catch { return { ...entry, state: 'failed', code: 'unsupported_agent_profile' } }
+      })
+    }
+    return { reconcile, uninstall, preview }
   }
   return { registry, supported }
 }
