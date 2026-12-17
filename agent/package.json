@@ -1,0 +1,18 @@
+{
+  "name": "podpost",
+  "version": "0.4.0",
+  "private": true,
+  "license": "MIT",
+  "description": "CLI and stdio MCP for the self-hosted Podpost collaboration server",
+  "type": "commonjs",
+  "bin": { "podpost": "bin/podpost.js" },
+  "main": "mcp.js",
+  "files": [
+    "README.md", "bin/podpost.js", "lib/actions.js", "lib/args.js", "lib/cli.js",
+    "lib/config.js", "lib/errors.js", "lib/lite.js",
+    "lib/plugin-account.js", "lib/rooms.js", "lib/release-manifest.js",
+    "mcp.js", "package.json"
+  ],
+  "scripts": { "test": "node --test \"test/*.test.js\"" },
+  "engines": { "node": ">=20" }
+}

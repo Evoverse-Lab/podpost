@@ -1,0 +1,15 @@
+node_modules/
+.orca/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+.ctx-desk/
+.podpost/
+dist/
+*.zip
+*.tgz
+*.log

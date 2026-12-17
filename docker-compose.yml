@@ -1,0 +1,15 @@
+services:
+  podpost:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8177}:${PORT:-8177}"
+    environment:
+      PORT: "${PORT:-8177}"
+      DATA_DIR: /data
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+    volumes:
+      - podpost-data:/data
+
+volumes:
+  podpost-data:

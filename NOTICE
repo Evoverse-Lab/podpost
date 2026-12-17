@@ -1,0 +1,50 @@
+Podpost third-party notices
+
+Brand artwork
+
+src/panel/lobe-marks.ts contains path data from @lobehub/icons-static-svg
+1.107.0, published by LobeHub. Source: https://github.com/lobehub/lobe-icons
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+src/panel/icons.ts includes path data from the Simple Icons project.
+Simple Icons contributors dedicate the collection to the public domain under
+CC0 1.0 Universal (SPDX: CC0-1.0). Individual brand guidelines and rights
+still apply. See https://simpleicons.org/ and
+https://creativecommons.org/publicdomain/zero/1.0/.
+
+All third-party AI and agent names, logos and other trademarks belong to
+their respective owners. Their use identifies compatible tools. Podpost
+has no official affiliation with or endorsement by these rights holders.
+Neither the project license nor CC0 grants rights to their trademarks.
+
+Development and optional dependencies
+
+Component         License          Use
+TypeScript        Apache-2.0       Type checking
+@types/node       MIT              Node.js type declarations
+puppeteer-core    Apache-2.0       Browser acceptance tests
+esbuild           MIT              Bundle the panel for browser tests
+
+These components are distributed by their respective projects under their
+own licenses. The standalone Podpost MCP/CLI has no npm runtime dependencies.

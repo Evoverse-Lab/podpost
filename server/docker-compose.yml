@@ -1,0 +1,5 @@
+# Podpost's default stack has one service. Use the repository root as the
+# project directory to reuse the same named volume as the root Compose command.
+# For an optional independent Hindsight deployment, see ../docs/self-hosting.md.
+include:
+  - ../docker-compose.yml

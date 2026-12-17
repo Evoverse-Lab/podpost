@@ -1,0 +1,13 @@
+{
+  "name": "podpost-development",
+  "version": "0.4.0",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "release": "node scripts/pack-release.mjs --commit HEAD --verify"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.7.3"
+  }
+}

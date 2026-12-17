@@ -1,0 +1,9 @@
+{
+  "name": "podpost-lite-server",
+  "version": "0.4.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Run the service with node server/index.js or the integration tests with node --test server/",
+  "main": "test/podpost.test.js",
+  "engines": { "node": ">=24" }
+}
