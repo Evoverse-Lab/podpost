@@ -33,6 +33,14 @@ Deploy privately in one container. Turn engineering context into structured card
 
 ---
 
+https://github.com/user-attachments/assets/1b6402a4-12d9-4abe-bac2-df224dd00ccd
+
+<div align="center">
+  <sub><strong>Watch Podpost in action (45s, 1080p):</strong> private single-container deployment, structured context cards, one-click handoff to Orca coding agents, and built-in MCP replies.</sub>
+</div>
+
+<br />
+
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/00-hero-workspace-handoff-dark.png" />

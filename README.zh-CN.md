@@ -33,6 +33,14 @@
 
 ---
 
+https://github.com/user-attachments/assets/5a5e5764-3f03-4227-a58f-0b90db284049
+
+<div align="center">
+  <sub><strong>45 秒快速了解 Podpost（1080p）：</strong>单容器私有化部署、结构化上下文卡片、一键零拷贝交接给 Orca 编程智能体与内置 MCP 自动回传。</sub>
+</div>
+
+<br />
+
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh/00-hero-workspace-handoff-dark.png" />
