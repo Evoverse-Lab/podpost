@@ -21,6 +21,7 @@ Deploy privately in one container. Turn engineering context into structured card
 </p>
 
 <p>
+  <a href="#deploy-your-private-team-server"><strong>🚀 Deploy Server</strong></a> ·
   <a href="#why-podpost">Why Podpost</a> ·
   <a href="#supported-platforms--roadmap">Platforms</a> ·
   <a href="#core-design-philosophy">Design Philosophy</a> ·
@@ -86,6 +87,49 @@ https://github.com/user-attachments/assets/1b6402a4-12d9-4abe-bac2-df224dd00ccd
   </tr>
 </table>
 </div>
+
+---
+
+<a id="deploy-your-private-team-server"></a>
+
+## 🚀 Deploy Your Private Team Server
+
+> [!IMPORTANT]
+> **One self-hosted container. Zero external databases. 100% inside your network.**
+> Podpost Server runs as a single zero-dependency **Node.js 24 + SQLite + SSE** process — no Postgres, no Redis, no cloud relay. Deploy once on your LAN/VPC and serve every teammate across **Orca**, **Claude Code**, **Codex**, and **T3 Code**.
+
+Grab [`Podpost-Server-0.5.0.zip`](../../releases) from [GitHub Releases](../../releases) (or `git clone <repo-url> && cd podpost`) and launch in under a minute:
+
+### Option A: Docker Compose (Recommended)
+
+```sh
+unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0
+docker compose up -d
+curl -fsS http://localhost:8177/api/health
+docker compose exec podpost node /app/server/index.js invite --note "alice"
+```
+
+### Option B: Bare-Metal Node.js 24 (Zero Dependencies)
+
+```sh
+unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0
+PORT=8177 DATA_DIR=./data node server/index.js
+
+# In another terminal, generate a single-use invite code:
+DATA_DIR=./data node server/index.js invite --note "alice"
+```
+
+The health check returns API 2 (`ok: true`). Share each single-use invite code privately with a teammate. For multi-machine teams behind HTTPS + unbuffered SSE, see the [Self-Hosting Guide](docs/self-hosting.md).
+
+### Server &amp; Client Packages ([GitHub Releases](../../releases))
+
+| Role / Platform | Standalone Package | Quick Launch / Install |
+| :--- | :--- | :--- |
+| **Team Server** | **`Podpost-Server-0.5.0.zip`** | `unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0 && docker compose up -d` · [Self-Hosting Guide](docs/self-hosting.md) |
+| **[Orca](https://github.com/stablyai/orca)** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
+| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` · [Guide](docs/claude-code-integration.md) |
+| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` · [Guide](docs/codex-integration.md) |
+| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` · [Guide](docs/t3code-integration.md) |
 
 ---
 
@@ -214,32 +258,16 @@ flowchart LR
 
 ### 1. Start the Self-Hosted Team Server
 
-Requires Docker Compose. SQLite, attachments, and the SSE replay log live in a single persistent volume:
+Download `Podpost-Server-0.5.0.zip` from [GitHub Releases](../../releases) (or clone the repository) and follow [Deploy Your Private Team Server](#deploy-your-private-team-server) above — either `docker compose up -d` or bare-metal `PORT=8177 DATA_DIR=./data node server/index.js` — then generate a single-use invite code for each teammate.
 
-```sh
-docker compose up -d
-curl -fsS http://localhost:8177/api/health
-docker compose exec podpost node /app/server/index.js invite --note "alice"
-```
+### 2. Install &amp; Connect Your Client
 
-The health check returns API 2 (`ok: true`). Share each single-use invite privately with a teammate. For multi-machine teams, put the server behind HTTPS with unbuffered SSE — see [Self-Hosting Guide](docs/self-hosting.md).
+Podpost requires Orca `1.4.274+` (for the native Orca plugin) and Node.js `20+` for the bundled MCP runtime.
 
-### 2. Install Podpost in Orca
+- **Orca Marketplace (easiest for Orca):** Search for **Podpost** in the [Orca Plugin Directory](https://orca.dev/plugins), or open **Settings → Plugins → Add marketplace**, enter `https://github.com/stablyai/orca-community-plugins.git` with ref `main`, then install **Podpost**.
+- **Manual / Multi-Platform ZIPs:** Use the platform install command from the [Server &amp; Client Packages](#deploy-your-private-team-server) table above (`Orca`, `Claude Code`, `Codex`, or `T3 Code`).
 
-Podpost requires Orca `1.4.274+` and Node.js `20+` for the bundled MCP runtime.
-
-Search for **Podpost** in the [Orca Plugin Directory](https://orca.dev/plugins). To install from the Community Marketplace in Orca, open **Settings → Plugins → Add marketplace**, enter `https://github.com/stablyai/orca-community-plugins.git` with ref `main`, then search for **Podpost** and select **Install**.
-
-For a manual installation, download the standalone package for your platform from [GitHub Releases](../../releases):
-
-| Platform | Release Package | Install / Launch |
-| :--- | :--- | :--- |
-| **Orca** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
-| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` |
-| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` |
-| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` |
-
-Open **Podpost** in Orca, enter your server URL, and register with your invite code:
+Open **Podpost** (in Orca or via `node agent/podpost.js panel`), enter your server URL, and register with your invite code:
 - **Local agent registration is off by default**, including after an upgrade from 0.4.0. In **Settings → MCP**, choose **Sync Now** or enable automatic sync. The confirmation lists the runtime directory, account file, and actual agent configuration paths. Confirm to install the runtime in `~/.podpost/mcp/` and register it with the listed agents.
 - **Before uninstalling Podpost**, choose **Uninstall Local MCP** in **Settings → MCP** to remove managed registrations, runtime files, and the exported account. This action is available even when automatic sync is off.
 - **Paired remote servers take one click**: Open **Settings → MCP**, review the account preview, and authorize sync to push the same MCP runtime to your paired remote Linux hosts.

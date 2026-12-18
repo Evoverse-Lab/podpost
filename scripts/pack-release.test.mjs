@@ -20,9 +20,10 @@ function checkout(t) {
   fs.mkdirSync(source)
   const copyPaths = [
     'src', 'agent', 'assets', 'docs/screenshots/en',
-    'docs/claude-code-integration.md', 'docs/codex-integration.md', 'docs/t3code-integration.md',
+    'docs/claude-code-integration.md', 'docs/codex-integration.md', 'docs/t3code-integration.md', 'docs/self-hosting.md',
     '.claude-plugin', '.mcp.json', 'commands', 'skills', 'hooks',
     '.agents', '.codex-plugin', 'plugins/codex',
+    'server', 'Dockerfile', 'docker-compose.yml', '.dockerignore',
     'orca-plugin.json', 'LICENSE', 'NOTICE'
   ]
   for (const name of copyPaths) {
@@ -53,7 +54,7 @@ test('version drift blocks publication by default and is explicit in a test buil
   assert.deepEqual(fs.readdirSync(out), ['Podpost-Orca-' + version + '.zip'])
 })
 
-test('release from a commit emits 4 isolated platform ZIPs without SHA256SUMS and passes full --verify', t => {
+test('release from a commit emits 5 isolated platform ZIPs (server + 4 clients) and passes full --verify', t => {
   const { source, out, version, agentVersion, pack } = checkout(t)
   agentVersion(version)
   const git = (...args) => execFileSync('git', args, { cwd: source, stdio: 'pipe' })
@@ -71,6 +72,7 @@ test('release from a commit emits 4 isolated platform ZIPs without SHA256SUMS an
     `Podpost-Claude-Code-${version}.zip`,
     `Podpost-Codex-${version}.zip`,
     `Podpost-Orca-${version}.zip`,
+    `Podpost-Server-${version}.zip`,
     `Podpost-T3-Code-${version}.zip`
   ]
   assert.deepEqual(fs.readdirSync(out).sort(), expectedZips)
@@ -79,12 +81,24 @@ test('release from a commit emits 4 isolated platform ZIPs without SHA256SUMS an
   const run = (cmd, args) => execFileSync(cmd, args, { stdio: 'pipe' })
   const listZip = name => run('unzip', ['-Z1', path.join(out, name)]).toString().trim().split('\n')
 
+  // 0. Server ZIP isolation
+  const srvFolder = `Podpost-Server-${version}`
+  const srvFiles = listZip(`${srvFolder}.zip`).map(p => p.slice(srvFolder.length + 1))
+  assert.ok(srvFiles.includes('server/index.js'))
+  assert.ok(srvFiles.includes('Dockerfile'))
+  assert.ok(srvFiles.includes('docker-compose.yml'))
+  assert.ok(srvFiles.includes('docs/self-hosting.md'))
+  assert.ok(srvFiles.includes('README.md'))
+  assert.ok(srvFiles.includes('LICENSE'))
+  assert.ok(srvFiles.includes('NOTICE'))
+  assert.ok(!srvFiles.some(p => p === 'orca-plugin.json' || p.startsWith('src/') || p.startsWith('agent/') || p.startsWith('.claude-plugin/') || p.startsWith('.codex-plugin/') || p.startsWith('plugins/codex/') || p.startsWith('server/test/')))
+
   // 1. Orca ZIP isolation
   const orcaFolder = `Podpost-Orca-${version}`
   const orcaFiles = listZip(`${orcaFolder}.zip`).map(p => p.slice(orcaFolder.length + 1))
   assert.ok(orcaFiles.includes('orca-plugin.json'))
   assert.ok(orcaFiles.includes('src/host/orca-adapter.ts'))
-  assert.ok(!orcaFiles.some(p => p.startsWith('src/standalone/') || p.startsWith('.claude-plugin/') || p.startsWith('.codex-plugin/') || p.startsWith('plugins/codex/')))
+  assert.ok(!orcaFiles.some(p => p.startsWith('server/') || p === 'Dockerfile' || p === 'docker-compose.yml' || p.startsWith('src/standalone/') || p.startsWith('.claude-plugin/') || p.startsWith('.codex-plugin/') || p.startsWith('plugins/codex/')))
   assert.ok(!orcaFiles.some(p => /src\/host\/(?:claude-code|codex|t3code|composite-adapter)/.test(p)))
   const orcaAgent = orcaFiles.filter(p => p.startsWith('agent/')).map(p => p.slice(6)).sort()
   assert.deepEqual(orcaAgent, release.RUNTIME_FILES)

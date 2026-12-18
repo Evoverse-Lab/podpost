@@ -21,6 +21,7 @@
 </p>
 
 <p>
+  <a href="#私有化部署你的团队服务端"><strong>🚀 部署服务端</strong></a> ·
   <a href="#为什么做-podpost">为什么做 Podpost</a> ·
   <a href="#支持平台与路线图">支持平台</a> ·
   <a href="#核心设计思路">核心设计思路</a> ·
@@ -86,6 +87,49 @@ https://github.com/user-attachments/assets/5a5e5764-3f03-4227-a58f-0b90db284049
   </tr>
 </table>
 </div>
+
+---
+
+<a id="私有化部署你的团队服务端"></a>
+
+## 🚀 私有化部署你的团队服务端
+
+> [!IMPORTANT]
+> **单个零依赖容器，零外部数据库，数据 100% 留在团队内网。**
+> Podpost 服务端仅需一个 **Node.js 24 + SQLite + SSE** 进程（无需 Postgres、Redis 或任何云端中转）。内网一次部署，即可同时服务 **Orca**、**Claude Code**、**Codex** 与 **T3 Code** 全部团队成员。
+
+从 [GitHub Releases](../../releases) 下载独立服务端包 **`Podpost-Server-0.5.0.zip`**（或 `git clone <repo-url> && cd podpost`），1 分钟即可在内网跑通：
+
+### 方式 A：Docker Compose 一键启动（推荐）
+
+```sh
+unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0
+docker compose up -d
+curl -fsS http://localhost:8177/api/health
+docker compose exec podpost node /app/server/index.js invite --note "alice"
+```
+
+### 方式 B：裸机 Node.js 24 零依赖直跑
+
+```sh
+unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0
+PORT=8177 DATA_DIR=./data node server/index.js
+
+# 在另一个终端生成一次性邀请码：
+DATA_DIR=./data node server/index.js invite --note "alice"
+```
+
+健康检查返回 API 2（`ok: true`）。将一次性邀请码私下发给同事即可注册登录；跨机器团队部署请配置 HTTPS 与无缓冲 SSE，详见 [自托管部署指南](docs/self-hosting.md)。
+
+### 服务端与全平台客户端分开下载（[GitHub Releases](../../releases)）
+
+| 角色 / 平台 | Release 独立包 | 一键启动 / 安装命令 |
+| :--- | :--- | :--- |
+| **团队服务端** | **`Podpost-Server-0.5.0.zip`** | `unzip Podpost-Server-0.5.0.zip && cd Podpost-Server-0.5.0 && docker compose up -d` · [自托管指南](docs/self-hosting.md) |
+| **[Orca](https://github.com/stablyai/orca)** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
+| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` · [集成指南](docs/claude-code-integration.md) |
+| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` · [集成指南](docs/codex-integration.md) |
+| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` · [集成指南](docs/t3code-integration.md) |
 
 ---
 
@@ -214,32 +258,16 @@ flowchart LR
 
 ### 1. 启动单容器团队服务端
 
-只需安装 Docker Compose，SQLite、附件与 SSE 重放日志保存在同一持久化卷中：
+从 [GitHub Releases](../../releases) 下载 `Podpost-Server-0.5.0.zip`（或克隆仓库），按上方 [私有化部署你的团队服务端](#私有化部署你的团队服务端) 使用 `docker compose up -d` 或裸机 `PORT=8177 DATA_DIR=./data node server/index.js` 一键拉起，再为每位同事生成一次性邀请码即可。
 
-```sh
-docker compose up -d
-curl -fsS http://localhost:8177/api/health
-docker compose exec podpost node /app/server/index.js invite --note "alice"
-```
+### 2. 安装并接入客户端
 
-健康检查返回 API 2（`ok: true`）。将一次性邀请码私下发给同事即可注册；跨机器团队部署请配置 HTTPS 与无缓冲 SSE，详见 [自托管部署指南](docs/self-hosting.md)。
+Podpost 原生插件需要 Orca `1.4.274+`，内置 MCP 运行时需要本机 Node.js `20+`。
 
-### 2. 在 Orca 中安装 Podpost
+- **Orca 插件商店（Orca 用户推荐）：** 在 [Orca 官方插件目录](https://orca.dev/plugins) 搜索 **Podpost**；或在 Orca 的 **Settings → Plugins → Add marketplace** 中添加社区源 `https://github.com/stablyai/orca-community-plugins.git`（分支 `main`）后搜索安装。
+- **手动 / 多平台独立包：** 按上方 [服务端与全平台客户端分开下载](#私有化部署你的团队服务端) 表格中的对应命令安装 `Orca`、`Claude Code`、`Codex` 或 `T3 Code`。
 
-Podpost 需要 Orca `1.4.274+`，内置 MCP 需要本机 Node.js `20+`。
-
-在 [Orca 官方插件目录](https://orca.dev/plugins) 搜索 **Podpost**。也可以在 Orca 的 **Settings → Plugins → Add marketplace** 中添加社区源 `https://github.com/stablyai/orca-community-plugins.git`，分支填写 `main`，然后搜索 **Podpost** 并点击 **Install**。
-
-手动安装时，从 [GitHub Releases](../../releases) 按平台下载对应独立包：
-
-| 平台 | Release 独立包 | 一键安装 / 启动命令 |
-| :--- | :--- | :--- |
-| **Orca** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
-| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` |
-| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` |
-| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` |
-
-打开 Orca 中的 **Podpost**，填入服务端地址并用邀请码注册登录：
+打开 **Podpost**（在 Orca 侧栏或运行 `node agent/podpost.js panel`），填入服务端地址并用邀请码注册登录：
 - **本机外部 Agent 注册默认关闭**，从 0.4.0 升级也需要重新授权。在 **设置 → MCP** 点击「立即同步」或打开自动同步开关，核对运行时目录、账号文件和 Agent 配置文件的实际路径。确认后才会向 `~/.podpost/mcp/` 安装运行时并注册。
 - **卸载插件前**，在 **设置 → MCP** 点击「卸载本机托管」，可移除托管的外部 Agent 注册、运行时文件及导出的登录凭据。关闭自动同步后仍可清理旧版安装。
 - **远端主机一键同步**：在 **设置 → MCP** 中勾选已配对远端服务器，核对账号预览后点击授权即可同步安装并随版本升级；

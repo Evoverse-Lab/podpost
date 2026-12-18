@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -24,14 +24,40 @@ const EXECUTABLE_PATHS = new Set([
   'plugins/codex/scripts/podpost-unread-hook.mjs'
 ])
 
-const PLATFORMS = ['orca', 'claude-code', 'codex', 't3code']
+const PLATFORMS = ['server', 'orca', 'claude-code', 'codex', 't3code']
 
 const PLATFORM_FOLDER_PREFIX = {
+  server: 'Podpost-Server-',
   orca: 'Podpost-Orca-',
   'claude-code': 'Podpost-Claude-Code-',
   codex: 'Podpost-Codex-',
   t3code: 'Podpost-T3-Code-'
 }
+
+const SERVER_PATHS = [
+  '.dockerignore',
+  'Dockerfile',
+  'docker-compose.yml',
+  'docs/self-hosting.md',
+  'server/README.md',
+  'server/accounts.js',
+  'server/attachments.js',
+  'server/docker-compose.yml',
+  'server/http.js',
+  'server/index.html',
+  'server/index.js',
+  'server/messages.js',
+  'server/package.json',
+  'server/preferences.js',
+  'server/room-bots.js',
+  'server/room-http.js',
+  'server/room-messages.js',
+  'server/room-model.js',
+  'server/room-schema.js',
+  'server/rooms.js',
+  'server/store.js',
+  'server/stream.js'
+]
 
 const CLAUDE_CODE_PATHS = [
   '.claude-plugin/plugin.json',
@@ -68,7 +94,15 @@ const T3CODE_PATHS = [
 ]
 
 const FORBIDDEN_BY_PLATFORM = {
+  server: [
+    /^orca-plugin\.json$/, /^src\//, /^agent\//, /^assets\//,
+    /^\.claude-plugin\//, /^commands\//, /^hooks\//, /^skills\//, /^\.mcp\.json$/,
+    /^\.agents\//, /^\.codex-plugin\//, /^plugins\/codex\//,
+    /^docs\/(?:claude-code|codex|t3code)-integration\.md$/,
+    /^server\/test\//
+  ],
   orca: [
+    /^server\//, /^Dockerfile$/, /^docker-compose\.yml$/, /^\.dockerignore$/, /^docs\/self-hosting\.md$/,
     /^\.claude-plugin\//, /^commands\//, /^skills\//, /^hooks\//, /^\.mcp\.json$/,
     /^\.agents\//, /^\.codex-plugin\//, /^plugins\/codex\//,
     /^src\/standalone\//, /^src\/host\/(?:claude-code|codex|t3code|composite-adapter)/,
@@ -76,16 +110,19 @@ const FORBIDDEN_BY_PLATFORM = {
     /^agent\/(?:panel-daemon\.cjs|panel-ui\.html|podpost\.js)$/
   ],
   'claude-code': [
+    /^server\//, /^Dockerfile$/, /^docker-compose\.yml$/, /^\.dockerignore$/, /^docs\/self-hosting\.md$/,
     /^orca-plugin\.json$/, /^src\//,
     /^\.agents\//, /^\.codex-plugin\//, /^plugins\/codex\//,
     /^docs\/(?:codex|t3code)-integration\.md$/
   ],
   codex: [
+    /^server\//, /^Dockerfile$/, /^docker-compose\.yml$/, /^\.dockerignore$/, /^docs\/self-hosting\.md$/,
     /^orca-plugin\.json$/, /^src\//,
     /^\.claude-plugin\//, /^commands\//, /^hooks\//, /^skills\//, /^\.mcp\.json$/,
     /^docs\/(?:claude-code|t3code)-integration\.md$/
   ],
   t3code: [
+    /^server\//, /^Dockerfile$/, /^docker-compose\.yml$/, /^\.dockerignore$/, /^docs\/self-hosting\.md$/,
     /^orca-plugin\.json$/, /^src\//,
     /^\.claude-plugin\//, /^commands\//, /^hooks\//, /^skills\//, /^\.mcp\.json$/,
     /^\.agents\//, /^\.codex-plugin\//, /^plugins\/codex\//,
@@ -94,6 +131,43 @@ const FORBIDDEN_BY_PLATFORM = {
 }
 
 function platformReadme(platform, version) {
+  if (platform === 'server') {
+    return Buffer.from([
+      `# Podpost Server (${version})`,
+      '',
+      'Self-hosted, single-container collaboration server for Podpost — zero external databases, zero cloud lock-in. Runs on Node.js 24 + built-in SQLite + SSE, serving teammates across **Orca**, **Claude Code**, **Codex**, and **T3 Code**.',
+      '',
+      '## Option A: Docker Compose (Recommended)',
+      '',
+      '```sh',
+      'docker compose up -d',
+      'curl -fsS http://localhost:8177/api/health',
+      'docker compose exec podpost node /app/server/index.js invite --note "alice"',
+      '```',
+      '',
+      '## Option B: Bare-Metal Node.js 24 (Zero Dependencies)',
+      '',
+      '```sh',
+      'PORT=8177 DATA_DIR=./data node server/index.js',
+      '# In another terminal, generate a single-use invite code:',
+      'DATA_DIR=./data node server/index.js invite --note "alice"',
+      '```',
+      '',
+      '## Configuration',
+      '',
+      '| Variable | Default | Description |',
+      '| :--- | :--- | :--- |',
+      '| `PORT` | `8177` | HTTP listen port |',
+      '| `DATA_DIR` | `./data` (`/data` in Docker) | Persistent directory for SQLite database and attachments |',
+      '| `PUBLIC_URL` | *(empty)* | Optional external base URL shown in startup logs |',
+      '',
+      '## Full Documentation',
+      '',
+      '- Self-Hosting, HTTPS & Reverse Proxy Guide: [`docs/self-hosting.md`](docs/self-hosting.md)',
+      '- Server HTTP API, SSE & Backup Reference: [`server/README.md`](server/README.md)',
+      ''
+    ].join('\n'), 'utf8')
+  }
   if (platform === 'claude-code') {
     return Buffer.from([
       `# Podpost for Claude Code (${version})`,
@@ -223,6 +297,11 @@ function createSourceReader(source, commit) {
 }
 
 function collectPlatformFiles(reader, platform, version) {
+  if (platform === 'server') {
+    const entries = reader.readList([...legal, ...SERVER_PATHS])
+    entries.set('README.md', platformReadme('server', version))
+    return entries
+  }
   if (platform === 'orca') {
     const manifestBytes = reader.readList(['orca-plugin.json']).get('orca-plugin.json')
     const manifest = JSON.parse(manifestBytes)
@@ -281,7 +360,71 @@ function probeMcpStdio(scriptPath, env, expectedVersion, expectUiHtml) {
   }
 }
 
-function verifyZip({ work, platform, zip, folder, files, agentVersion, digest }) {
+async function verifyServerPackage(pkgRoot, work, expectedVersion, allowVersionMismatch) {
+  const serverPkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'server/package.json'), 'utf8'))
+  if (!allowVersionMismatch) assert.equal(serverPkg.version, expectedVersion, 'Server package version mismatch')
+  for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies', 'bundledDependencies', 'bundleDependencies']) {
+    assert.deepEqual(Object.keys(serverPkg[field] || {}), [], 'Server runtime dependencies are not allowed')
+  }
+  assert.ok(fs.readFileSync(path.join(pkgRoot, 'Dockerfile'), 'utf8').includes('server/index.js'))
+  assert.ok(fs.readFileSync(path.join(pkgRoot, 'docker-compose.yml'), 'utf8').includes('build: .'))
+
+  const dataDir = path.join(work, 'server-data')
+  fs.mkdirSync(dataDir, { recursive: true })
+  const env = { PATH: process.env.PATH, PORT: '0', DATA_DIR: dataDir }
+  const entry = path.join(pkgRoot, 'server', 'index.js')
+  const child = spawn(process.execPath, [entry], { cwd: pkgRoot, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let stdout = ''
+  let stderr = ''
+  try {
+    const port = await new Promise((resolvePort, rejectPort) => {
+      const timer = setTimeout(() => rejectPort(new Error(`Server failed to start within 15s.\nstdout: ${stdout}\nstderr: ${stderr}`)), 15000)
+      child.stdout.on('data', chunk => {
+        stdout += chunk.toString('utf8')
+        const match = stdout.match(/Podpost listening on port (\d+)/)
+        if (match) {
+          clearTimeout(timer)
+          resolvePort(Number(match[1]))
+        }
+      })
+      child.stderr.on('data', chunk => { stderr += chunk.toString('utf8') })
+      child.once('error', err => { clearTimeout(timer); rejectPort(err) })
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer)
+        rejectPort(new Error(`Server exited early (code=${code}, signal=${signal}).\nstderr: ${stderr}`))
+      })
+    })
+
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { connection: 'close' } })
+    assert.equal(res.status, 200, 'Expected HTTP 200 from /api/health')
+    const health = await res.json()
+    assert.equal(health.ok, true, 'Expected ok: true from /api/health')
+    assert.equal(health.api, 2, 'Expected api: 2 from /api/health')
+
+    const invite = run(process.execPath, [entry, 'invite', '--note', 'verify'], {
+      cwd: pkgRoot,
+      env: { PATH: process.env.PATH, DATA_DIR: dataDir }
+    }).toString().trim()
+    assert.match(invite, /^[A-Za-z0-9_-]{12,}$/, 'Expected valid invite code from server CLI')
+
+    const exited = new Promise((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error('Server did not exit cleanly after SIGTERM')), 10000)
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer)
+        resolveExit({ code, signal })
+      })
+    })
+    child.kill('SIGTERM')
+    const { code } = await exited
+    assert.equal(code, 0, `Expected clean server exit (code 0), got ${code}.\nstderr: ${stderr}`)
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+    }
+  }
+}
+
+async function verifyZip({ work, platform, zip, folder, files, agentVersion, digest, version, allowVersionMismatch }) {
   const expectedZip = [...files.keys()].map(name => folder + '/' + name).sort()
   assert.deepEqual(run('unzip', ['-Z1', zip]).toString().trimEnd().split('\n').sort(), expectedZip)
   assertPlatformIsolation(platform, [...files.keys()])
@@ -294,6 +437,11 @@ function verifyZip({ work, platform, zip, folder, files, agentVersion, digest })
     const file = path.join(pkgRoot, name)
     assert.ok(fs.lstatSync(file).isFile() && fs.realpathSync(file) === file, name)
     assert.ok(fs.readFileSync(file).equals(bytes), 'ZIP content differs: ' + name)
+  }
+
+  if (platform === 'server') {
+    await verifyServerPackage(pkgRoot, work, version, allowVersionMismatch)
+    return
   }
 
   const home = path.join(work, 'home-' + platform)
@@ -325,7 +473,7 @@ function verifyZip({ work, platform, zip, folder, files, agentVersion, digest })
   }
 }
 
-function pack(options) {
+async function pack(options) {
   assert.ok(options.out, 'Pass --out <new or empty directory>')
   const requested = options.platform || 'all'
   const selected = requested === 'all' ? PLATFORMS : [requested]
@@ -337,6 +485,11 @@ function pack(options) {
   const pkg = JSON.parse(meta.get('agent/package.json'))
   for (const v of [version, pkg.version]) assert.match(v, /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/)
   if (!options['allow-version-mismatch']) assert.equal(version, pkg.version, 'Plugin and agent version mismatch')
+  if (selected.includes('server')) {
+    const serverPkg = JSON.parse(reader.readList(['server/package.json']).get('server/package.json'))
+    assert.match(serverPkg.version, /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/)
+    if (!options['allow-version-mismatch']) assert.equal(version, serverPkg.version, 'Plugin and server version mismatch')
+  }
   assert.equal(pkg.name, 'podpost')
   assert.deepEqual([...pkg.files].sort(), RUNTIME_FILES)
   for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies', 'bundledDependencies', 'bundleDependencies']) {
@@ -365,11 +518,17 @@ function pack(options) {
         fs.mkdirSync(path.dirname(target), { recursive: true })
         fs.writeFileSync(target, bytes, { mode: EXECUTABLE_PATHS.has(name) ? 0o755 : 0o644 })
       }
-      const { digest } = createReleaseManifest(path.join(pkgRoot, 'agent'))
+      const digest = platform === 'server' ? null : createReleaseManifest(path.join(pkgRoot, 'agent')).digest
       const zip = path.join(staging, folder + '.zip')
       run('zip', ['-qX', zip, '-@'], { cwd: work,
         input: [...files.keys()].sort().map(name => folder + '/' + name + '\n').join('') })
-      if (options.verify) verifyZip({ work, platform, zip, folder, files, agentVersion: pkg.version, digest })
+      if (options.verify) {
+        await verifyZip({
+          work, platform, zip, folder, files,
+          agentVersion: pkg.version, digest, version,
+          allowVersionMismatch: Boolean(options['allow-version-mismatch'])
+        })
+      }
       emitted.push(path.join(out, folder + '.zip'))
     }
     fs.renameSync(staging, out)
@@ -390,7 +549,7 @@ try {
     verify: { type: 'boolean' },
     'allow-version-mismatch': { type: 'boolean' }
   } })
-  pack(values)
+  await pack(values)
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1
