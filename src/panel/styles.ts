@@ -30,6 +30,40 @@ export const STYLES = `
   --target-soft: color-mix(in srgb, var(--target) 12%, transparent);
   --target-ring: color-mix(in srgb, var(--target) 35%, transparent);
 }
+:root[data-theme="dark"] {
+  --bg: #0f1115;
+  --fg: #f4f4f5;
+  --card: #161920;
+  --popover: #1b1f27;
+  --popover-fg: #f4f4f5;
+  --muted: #1e222b;
+  --muted-fg: #a1a1aa;
+  --accent: #272c38;
+  --accent-fg: #fafafa;
+  --primary: #38bdf8;
+  --primary-fg: #0b1620;
+  --border: #2a2f3a;
+  --input: #3a404f;
+  --danger: #f87171;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-podpost-theme="auto"] {
+    --bg: #0f1115;
+    --fg: #f4f4f5;
+    --card: #161920;
+    --popover: #1b1f27;
+    --popover-fg: #f4f4f5;
+    --muted: #1e222b;
+    --muted-fg: #a1a1aa;
+    --accent: #272c38;
+    --accent-fg: #fafafa;
+    --primary: #38bdf8;
+    --primary-fg: #0b1620;
+    --border: #2a2f3a;
+    --input: #3a404f;
+    --danger: #f87171;
+  }
+}
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body {

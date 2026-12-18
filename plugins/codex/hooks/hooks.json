@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/podpost-unread-hook.mjs",
+            "timeout": 2,
+            "statusMessage": "Checking Podpost unread cards"
+          }
+        ]
+      }
+    ]
+  }
+}

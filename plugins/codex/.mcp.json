@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "podpost": {
+      "command": "node",
+      "args": [
+        "./scripts/podpost-mcp.mjs"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "HOME",
+        "USERPROFILE",
+        "PATH",
+        "CODEX_HOME",
+        "PODPOST_HOME",
+        "PODPOST_MCP_PATH",
+        "PODPOST_URL",
+        "PODPOST_TOKEN",
+        "PODPOST_USER",
+        "PODPOST_OWNER",
+        "PODPOST_AGENT",
+        "PODPOST_HOST",
+        "PODPOST_WORKSPACE"
+      ],
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 60
+    }
+  }
+}

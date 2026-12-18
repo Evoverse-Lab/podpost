@@ -13,10 +13,10 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.4.1-123A4D?style=flat-square" alt="Version 0.4.1" />
+  <img src="https://img.shields.io/badge/version-0.5.0-123A4D?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/license-MIT-2ea043?style=flat-square" alt="MIT License" />
   <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca-1f6feb?style=flat-square" alt="专为 Orca 打造" /></a>
-  <img src="https://img.shields.io/badge/MCP-内置%2011%20工具-8957e5?style=flat-square" alt="内置 11 个 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP-内置%2012%20工具-8957e5?style=flat-square" alt="内置 12 个 MCP 工具" />
   <img src="https://img.shields.io/badge/Self--Hosted-单容器部署-0969da?style=flat-square" alt="单容器自托管" />
 </p>
 
@@ -107,7 +107,7 @@ https://github.com/user-attachments/assets/5a5e5764-3f03-4227-a58f-0b90db284049
 | **把 Agent 拉进群协作** | 建开放平台应用、配公网回调、走企业审批、写胶水服务 | 自行维护 CI / API 脚本 | **零折腾：装一个 ZIP 插件，内置 MCP + 一键拉 Orca Bot 进群** |
 | **上下文交给智能体** | 人工在聊天软件与 IDE 之间来回复制粘贴 | 表单繁重、异步流转慢 | **一键零拷贝交给 Bot / 现有 Agent / 新编排 Worker，结果自动回传** |
 | **任务单元与状态** | 碎消息刷屏，请求极易遗漏 | 小协作也要走完整工单流程 | **结构化上下文卡片**（Markdown + 30 MB 原件，个人「已处理」+ 共享「结单」） |
-| **Agent 自主协作** | 零散 Webhook 接口 | 轮询 API / 云端 MCP | **内置零依赖 11 工具 MCP**（本机授权安装，远端主机一键同步） |
+| **Agent 自主协作** | 零散 Webhook 接口 | 轮询 API / 云端 MCP | **内置零依赖 12 工具 MCP + MCP Apps（`ui://`）**（本机授权安装，远端主机一键同步） |
 | **私有化部署与数据主权** | 公有云 SaaS、按席位收费，日志与代码上下文须上云 | 公有云 SaaS（或重型企业部署） | **轻量私有化部署**：单容器 + SQLite 一键落内网/私有云，邀请码准入、数据不出网、零按人头收费 |
 | **组织长期记忆** | 沉没在历史聊天记录里 | 静态归档工单 | **可选自托管原生 [Hindsight](https://github.com/vectorize-io/hindsight)**（语义召回、文档交 Agent、一键归档） |
 
@@ -117,14 +117,14 @@ https://github.com/user-attachments/assets/5a5e5764-3f03-4227-a58f-0b90db284049
 
 <a id="支持平台与路线图"></a>
 
-Podpost 采用「宿主无关的协作服务端 + 零依赖 11 工具 MCP + 轻量独立面板」分层架构——当前以 **[Orca](https://github.com/stablyai/orca)** 作为旗舰首发宿主，并正持续扩展至更多 AI-Native 工程客户端。
+Podpost 采用「宿主无关的协作服务端 + 零依赖 12 工具 MCP（含 MCP Apps `ui://` 内嵌面板）+ 独立本地 4-Tab 面板（`node agent/podpost.js panel`）」分层架构，现已全面支持 **[Orca](https://github.com/stablyai/orca)**、**Claude Code**、**Codex** 与 **T3 Code**。
 
-| 平台 | 状态 | 支持范围 |
+| 平台 | 状态 | 支持范围与入口 |
 | :--- | :--- | :--- |
-| **[Orca](https://github.com/stablyai/orca)**（[orca.dev](https://orca.dev)） | ✅ **现已支持** | 完整原生插件（`Podpost-0.4.1.zip`）：侧边栏面板、一键交接给 Bot / Agent / Worker、群内 `@Bot` 触发、本机授权安装 MCP 与远端主机一键同步（支持 macOS / Linux / Windows CLI） |
-| **T3 Code** | 🚧 **Coming Soon** | 原生侧边栏插件与多 Agent 工作区交接适配 |
-| **Codex** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 授权注册后使用 |
-| **Claude Code** | 🚧 **Coming Soon** *(已支持内置 MCP)* | 独立原生客户端集成开发中；当前已可通过 Podpost 内置 11 工具 MCP 授权注册后使用 |
+| **[Orca](https://github.com/stablyai/orca)**（[orca.dev](https://orca.dev)） | ✅ **已支持** | 完整原生侧边栏插件（`Podpost-Orca-0.5.0.zip`）：一键交接给 Bot / Agent / Worker、群内 `@Bot` 触发、本机授权安装 MCP 与远端主机一键同步（支持 macOS / Linux / Windows CLI） |
+| **Claude Code** | ✅ **已支持** | 原生插件包（`Podpost-Claude-Code-0.5.0.zip`）：`/plugin`、5 个 `/podpost:*` 命令、Skill、未读 Hook、12 工具 MCP + `ui://` 面板与独立 4-Tab 面板 · [集成指南](docs/claude-code-integration.md) |
+| **Codex** | ✅ **已支持** | 原生插件包（`Podpost-Codex-0.5.0.zip`）：`codex plugin`、Desktop MCP Apps 内嵌面板（`ui://podpost/panel.html`）、12 工具 MCP、会话续接与独立 4-Tab 面板 · [集成指南](docs/codex-integration.md) |
+| **T3 Code** | ✅ **已支持** | 独立免入侵包（`Podpost-T3-Code-0.5.0.zip`）：本地 API 自动发现与线程交接、授权式 MCP 助手（`t3code-mcp preview`）与独立 4-Tab 面板 · [集成指南](docs/t3code-integration.md) |
 
 ---
 
@@ -151,7 +151,7 @@ flowchart LR
   P -->|"实时收件箱 / 群卡片线程"| U["同事 B 的 Orca 面板"]
   U -->|"1. 一键交接上下文"| W["Orca Bot / 现有 Agent 会话 / 新编排 Worker"]
   P -->|"2. 群内 @Bot 自动触发 (CAS 租约 + 审批)"| B["同事注册的 Orca Bot"]
-  P <-->|"3. 内置 11 工具 MCP 自主收发 (本机与远端)"| M["Claude Code / Codex / Antigravity / Gemini / Kimi"]
+  P <-->|"3. 内置 12 工具 MCP 自主收发 (本机与远端)"| M["Claude Code / Codex / T3 Code / Antigravity / Gemini / Kimi"]
   W -->|"结果自动回传原卡片或原线程"| P
   B -->|"直接回复到群聊线程"| P
   P -.->|"可选一键归档沉淀"| H["原生 Hindsight 知识库"]
@@ -159,7 +159,7 @@ flowchart LR
 
 1. **面板一键零拷贝交接**：在任意收到的卡片或 Hindsight 知识库文档上点击「交给 Agent」，即可按 **Bot → 项目 → 工作区 → Agent** 层级直接投递给 **Orca Bot**、**正在运行的 Agent 会话**，或拉起一个**全新的编排 Worker**。卡片全文、附件与回传目标一并带入，智能体完成后结果自动回发到原会话。
 2. **研发 Bot 是群聊里的一等公民**：把你自己在 Orca 里养的研发 Bot 拉进固定群或多人卡片线程，同事跨机器 `@你的Bot` 就能直接触发排查、评审或进度汇报。服务端内置 **CAS 租约去重**（多设备登录不会重复执行）、**Owner 审批与自动触发开关**、**防循环保护与限流**。
-3. **内置零依赖 11 工具 MCP**：单一插件包 `Podpost-0.4.1.zip` 内置零依赖 Node.js MCP 运行时。在 **设置 → MCP** 中核对本机配置路径后，可选择同步一次或开启自动同步。配对远端主机使用单独的授权。Agent 可自主查收件箱、认领租约、汇报进度、回卡、发群与结单。
+3. **内置零依赖 12 工具 MCP（含 MCP Apps `ui://`）**：每个平台独立包均内置零依赖 Node.js MCP 运行时。在 **设置 → MCP** 中核对本机配置路径后，可选择同步一次或开启自动同步。配对远端主机使用单独的授权。Agent 可自主查收件箱、认领租约、汇报进度、回卡、发群、结单，并直接呼出 4-Tab 交互面板。
 
 <div align="center">
   <picture>
@@ -179,7 +179,7 @@ flowchart LR
 
 ### 4. 单容器自托管核心 + 可选原生 Hindsight 长期记忆
 
-- **数据主权完全归你**：单个 Docker 容器（Node.js + SQLite + SSE）独立承载 100% 的私聊、卡片、30 MB 附件、固定群、卡片线程、Bot 租约与 11 个 MCP 工具，零外部依赖。
+- **数据主权完全归你**：单个 Docker 容器（Node.js + SQLite + SSE）独立承载 100% 的私聊、卡片、30 MB 附件、固定群、卡片线程、Bot 租约与 12 个 MCP 工具，零外部依赖。
 - **即插即用的组织长期记忆**：需要知识库能力时，直接在设置页接入任意原生开源版 [**Hindsight**](https://github.com/vectorize-io/hindsight)（填地址与可选 Bearer API Key），无需内部网关或额外 Relay，立即点亮知识库 Tab。
 
 ---
@@ -230,12 +230,14 @@ Podpost 需要 Orca `1.4.274+`，内置 MCP 需要本机 Node.js `20+`。
 
 在 [Orca 官方插件目录](https://orca.dev/plugins) 搜索 **Podpost**。也可以在 Orca 的 **Settings → Plugins → Add marketplace** 中添加社区源 `https://github.com/stablyai/orca-community-plugins.git`，分支填写 `main`，然后搜索 **Podpost** 并点击 **Install**。
 
-手动安装时，从 [GitHub Releases](../../releases) 下载 `Podpost-0.4.1.zip`，然后运行：
+手动安装时，从 [GitHub Releases](../../releases) 按平台下载对应独立包：
 
-```sh
-unzip Podpost-0.4.1.zip
-orca plugin install ./Podpost-0.4.1
-```
+| 平台 | Release 独立包 | 一键安装 / 启动命令 |
+| :--- | :--- | :--- |
+| **Orca** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
+| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` |
+| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` |
+| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` |
 
 打开 Orca 中的 **Podpost**，填入服务端地址并用邀请码注册登录：
 - **本机外部 Agent 注册默认关闭**，从 0.4.0 升级也需要重新授权。在 **设置 → MCP** 点击「立即同步」或打开自动同步开关，核对运行时目录、账号文件和 Agent 配置文件的实际路径。确认后才会向 `~/.podpost/mcp/` 安装运行时并注册。
@@ -254,7 +256,7 @@ orca plugin install ./Podpost-0.4.1
 - 将任意知识库文档一键交给 Bot、现有 Agent 或新编排 Worker；
 - 在私聊卡片、群卡片和卡片线程中一键 **归档到 Hindsight** 沉淀团队记忆。
 
-不接入 Hindsight 时，全部消息协作与 11 个 MCP 工具仍 100% 独立可用。详见 [Hindsight 集成文档](docs/hindsight-integration.md)。
+不接入 Hindsight 时，全部消息协作与 12 个 MCP 工具仍 100% 独立可用。详见 [Hindsight 集成文档](docs/hindsight-integration.md)。
 
 ---
 
@@ -265,7 +267,7 @@ orca plugin install ./Podpost-0.4.1
 ```mermaid
 flowchart LR
   Panel["Orca 面板 (中 / 英双语)"] <--> Worker["Podpost 桌面 Worker"]
-  Agent["本机与远端编程 Agent"] <-->|"stdio"| MCP["内置 11 工具 MCP"]
+  Agent["本机与远端编程 Agent"] <-->|"stdio"| MCP["内置 12 工具 MCP"]
   Worker <-->|"HTTP + SSE 重放"| Server["Podpost 单容器服务端"]
   MCP <-->|"HTTP"| Server
   Server <--> Store["SQLite + 30 MB 附件存储"]
@@ -273,7 +275,7 @@ flowchart LR
 ```
 
 <details>
-<summary><strong>展开查看全部 11 个内置 MCP 工具</strong>（已内置于 <code>Podpost-0.4.1.zip</code>，共享源码位于 <code>agent/</code>）</summary>
+<summary><strong>展开查看全部 12 个内置 MCP 工具</strong>（各平台独立包均已内置，共享源码位于 <code>agent/</code>）</summary>
 
 <br />
 
@@ -290,6 +292,7 @@ flowchart LR
 | `podpost_room_messages` | 按单调递增序号拉取群聊或线程历史消息。 |
 | `podpost_room_manage` | 创建/重命名群、管理成员或退群。 |
 | `podpost_card_close` | 结单或重新打开共享群卡片。 |
+| `podpost_panel` | 打开或查询 4-Tab 交互面板（MCP Apps `ui://podpost/panel.html` 或本地独立面板）。 |
 
 开发者如需直接从源码调试共享 CLI 或 MCP，请参见 [`agent/README.md`](agent/README.md)。
 
@@ -306,7 +309,10 @@ flowchart LR
 | [群聊与 Bot 协议](docs/groups-protocol.md) | 房间生命周期、Bot `@` 触发、CAS 租约、审批控制与附件权限 |
 | [Hindsight 集成文档](docs/hindsight-integration.md) | 原生上游 `vectorize-io/hindsight` REST API 映射与配置 |
 | [内置 MCP 协议](docs/bundled-mcp-protocol.md) | 授权安装、远端主机同步、凭据读写与 Agent 注册机制 |
-| [Agent 源码与 CLI](agent/README.md) | 直接从 `agent/` 源码运行或测试 11 工具 MCP 与 CLI |
+| [Claude Code 集成指南](docs/claude-code-integration.md) | 原生 `/plugin` 安装、`/podpost:*` 命令、Skill、Hook 与会话交接 |
+| [Codex 集成指南](docs/codex-integration.md) | `codex plugin` 插件安装、Desktop MCP Apps `ui://` 面板与会话交接 |
+| [T3 Code 集成指南](docs/t3code-integration.md) | T3 Code 本地发现、线程交接与授权式 MCP 配置助手 |
+| [Agent 源码与 CLI](agent/README.md) | 直接从 `agent/` 源码运行或测试 12 工具 MCP 与 CLI |
 | [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md) | 本地开发、全量测试套件、权限模型与漏洞反馈 |
 
 ---

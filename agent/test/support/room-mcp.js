@@ -43,7 +43,7 @@ const toolCall = (id, name, args) => ({
 
 async function exerciseRoomTools(server, mcp, card) {
   const expected = (await mcp.request({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).result.tools.map(t => t.name)
-  assert.equal(expected.length, 11)
+  assert.equal(expected.length, 12)
   const seen = new Set()
   let id = 1
   const call = async (name, args, shouldFail = false) => {
@@ -94,6 +94,7 @@ async function exerciseRoomTools(server, mcp, card) {
   assert.equal((await call('room_manage', { action: 'remove_member', room_id, username: 'bob' })).room.members.length, 1)
   assert.equal((await call('room_manage', { action: 'add_members', room_id, usernames: ['bob'] })).room.members.length, 2)
   assert.equal((await call('room_manage', { action: 'leave', room_id })).ok, true)
+  assert.equal((await call('panel', { action: 'status' })).ok, true)
   assert.deepEqual([...seen].sort(), expected.sort())
 }
 

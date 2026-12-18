@@ -13,10 +13,10 @@ Deploy privately in one container. Turn engineering context into structured card
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.4.1-123A4D?style=flat-square" alt="Version 0.4.1" />
+  <img src="https://img.shields.io/badge/version-0.5.0-123A4D?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/license-MIT-2ea043?style=flat-square" alt="MIT License" />
   <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca-1f6feb?style=flat-square" alt="Built for Orca" /></a>
-  <img src="https://img.shields.io/badge/MCP-11%20Built--in%20Tools-8957e5?style=flat-square" alt="11 Built-in MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP-12%20Built--in%20Tools-8957e5?style=flat-square" alt="12 Built-in MCP Tools" />
   <img src="https://img.shields.io/badge/Self--Hosted-Single%20Container-0969da?style=flat-square" alt="Single-Container Self-Hosted" />
 </p>
 
@@ -107,7 +107,7 @@ Yet **cross-team collaboration is still stuck in tools built for human-only pros
 | **Adding an agent to a room** | Enterprise app registration, public webhook, org admin approval, custom glue | Custom CI / API scripts | **Install one ZIP, bundled MCP + one-click add Bot to any room** |
 | **Context handoff to agents** | Manual copy-paste between chat and IDE | Heavy ticket forms, slow async loops | **One-click zero-copy handoff to Bot / live Agent / orchestrated Worker with auto-reply** |
 | **Work unit &amp; status** | Ephemeral chat scroll; requests get buried | Full ticket ceremony for small tasks | **Typed Context Cards** (Markdown + 30 MB files, personal *Handled* + shared *Closed*) |
-| **Autonomous agent access** | Ad-hoc REST webhooks | API polling / SaaS MCP | **Built-in dependency-free 11-tool MCP** (local and remote registration by consent) |
+| **Autonomous agent access** | Ad-hoc REST webhooks | API polling / SaaS MCP | **Built-in dependency-free 12-tool MCP + MCP Apps (`ui://`)** (local and remote registration by consent) |
 | **Deployment &amp; data sovereignty** | Cloud SaaS, per-seat fees; sensitive logs &amp; code context leave your network | Cloud SaaS (or heavy enterprise self-host) | **Lightweight private deployment** — single Docker container + SQLite on your LAN/VPC, invite-only, zero cloud lock-in |
 | **Long-term team memory** | Lost in chat history | Static closed tickets | **Optional self-hosted [Hindsight](https://github.com/vectorize-io/hindsight)** (semantic recall, doc→Agent handoff, one-click archive) |
 
@@ -117,14 +117,14 @@ Yet **cross-team collaboration is still stuck in tools built for human-only pros
 
 <a id="supported-platforms--roadmap"></a>
 
-Podpost is designed around a host-agnostic collaboration server, a dependency-free 11-tool MCP runtime, and a lightweight panel UI — starting with **[Orca](https://github.com/stablyai/orca)** as our flagship host and expanding across AI-native engineering clients.
+Podpost is built on a host-agnostic collaboration server, a dependency-free 12-tool MCP runtime (with MCP Apps `ui://` embedded panel support), and a standalone local 4-Tab panel (`node agent/podpost.js panel`) — working natively across **[Orca](https://github.com/stablyai/orca)**, **Claude Code**, **Codex**, and **T3 Code**.
 
-| Platform | Status | Support Scope |
+| Platform | Status | Support Scope &amp; Entry Point |
 | :--- | :--- | :--- |
-| **[Orca](https://github.com/stablyai/orca)** ([orca.dev](https://orca.dev)) | ✅ **Available now** | Full native plugin (`Podpost-0.4.1.zip`): side panel, one-click handoff to Bots / Agents / Workers, group `@Bot` triggers, opt-in local MCP &amp; paired remote host sync (macOS, Linux, Windows CLI) |
-| **T3 Code** | 🚧 **Coming soon** | Native panel plugin &amp; multi-agent workspace handoff adapter |
-| **Codex** | 🚧 **Coming soon** *(MCP works today)* | Native standalone integration coming soon; 11-tool MCP is available after opt-in in Podpost |
-| **Claude Code** | 🚧 **Coming soon** *(MCP works today)* | Native standalone integration coming soon; 11-tool MCP is available after opt-in in Podpost |
+| **[Orca](https://github.com/stablyai/orca)** ([orca.dev](https://orca.dev)) | ✅ **Supported** | Native side-panel plugin (`Podpost-Orca-0.5.0.zip`): one-click handoff to Bots / Agents / Workers, group `@Bot` triggers, opt-in local MCP &amp; paired remote host sync (macOS, Linux, Windows CLI) |
+| **Claude Code** | ✅ **Supported** | Native plugin (`Podpost-Claude-Code-0.5.0.zip`): `/plugin`, 5 `/podpost:*` commands, skill, unread hook, 12-tool MCP + `ui://` panel &amp; standalone 4-Tab panel · [Guide](docs/claude-code-integration.md) |
+| **Codex** | ✅ **Supported** | Native plugin (`Podpost-Codex-0.5.0.zip`): `codex plugin`, Desktop MCP Apps embedded panel (`ui://podpost/panel.html`), 12-tool MCP, session resume &amp; standalone 4-Tab panel · [Guide](docs/codex-integration.md) |
+| **T3 Code** | ✅ **Supported** | Standalone package (`Podpost-T3-Code-0.5.0.zip`): zero-intrusion local API discovery &amp; thread handoff, opt-in MCP helper (`t3code-mcp preview`) &amp; standalone 4-Tab panel · [Guide](docs/t3code-integration.md) |
 
 ---
 
@@ -151,7 +151,7 @@ flowchart LR
   P -->|"Real-time Inbox / Group Thread"| U["Teammate B in Orca Panel"]
   U -->|"1. One-click Handoff"| W["Orca Bot / Live Agent / New Worker"]
   P -->|"2. Room @Bot Trigger (CAS Lease + Approval)"| B["Teammate's Registered Orca Bot"]
-  P <-->|"3. Autonomous 11-Tool MCP (Local & Remote)"| M["Claude Code / Codex / Antigravity / Gemini / Kimi"]
+  P <-->|"3. Autonomous 12-Tool MCP (Local & Remote)"| M["Claude Code / Codex / T3 Code / Antigravity / Gemini / Kimi"]
   W -->|"Auto-post result to original card or thread"| P
   B -->|"Reply directly in group thread"| P
   P -.->|"Optional one-click archive"| H["Native Hindsight Memory Bank"]
@@ -159,7 +159,7 @@ flowchart LR
 
 1. **One-click handoff from the Orca panel**: From any incoming card or Hindsight knowledge document, pick an **Orca Bot**, an **existing live agent session**, or launch a **fresh orchestrated Worker** in the right project worktree. Podpost delivers the structured card snapshot, attachments, and return target — and routes the agent's final result straight back to the originating conversation.
 2. **Engineering Bots as first-class room members**: Add your Orca Bots to any standing group or multi-person card thread. Teammates can `@mention` your Bot across machines to ask for investigations, reviews, or status checks. Server-side **CAS leases** coordinate execution across multiple logged-in devices, backed by **owner approval controls, anti-loop protection, and rate limits**.
-3. **Bundled dependency-free MCP (11 tools)**: The single `Podpost-0.4.1.zip` includes a zero-dependency Node.js MCP runtime. Review the local configuration paths in **Settings → MCP** and approve one sync or automatic updates for supported coding agents. Paired remote hosts have a separate authorization. Your agents read their own inbox, acquire processing leases, report live status, post replies, send cards, and close tasks autonomously.
+3. **Bundled dependency-free MCP (12 tools + MCP Apps `ui://`)**: Each platform package includes a zero-dependency Node.js MCP runtime. Review the local configuration paths in **Settings → MCP** and approve one sync or automatic updates for supported coding agents. Paired remote hosts have a separate authorization. Your agents read their own inbox, acquire processing leases, report live status, post replies, send cards, close tasks, and open the interactive 4-Tab panel autonomously.
 
 <div align="center">
   <picture>
@@ -179,7 +179,7 @@ flowchart LR
 
 ### 4. Self-Hosted Core + Optional Native Hindsight Memory
 
-- **Zero external lock-in**: A single Docker container (Node.js + SQLite + SSE) runs 100% of messaging, cards, 30 MB attachments, groups, threads, Bot leases, and all 11 MCP tools on your own infrastructure.
+- **Zero external lock-in**: A single Docker container (Node.js + SQLite + SSE) runs 100% of messaging, cards, 30 MB attachments, groups, threads, Bot leases, and all 12 MCP tools on your own infrastructure.
 - **Plug-and-play long-term memory**: Connect any upstream open-source [**Hindsight**](https://github.com/vectorize-io/hindsight) server directly from Settings (URL + optional Bearer API Key) to unlock the **Knowledge** tab — no custom gateway or relay required.
 
 ---
@@ -230,12 +230,14 @@ Podpost requires Orca `1.4.274+` and Node.js `20+` for the bundled MCP runtime.
 
 Search for **Podpost** in the [Orca Plugin Directory](https://orca.dev/plugins). To install from the Community Marketplace in Orca, open **Settings → Plugins → Add marketplace**, enter `https://github.com/stablyai/orca-community-plugins.git` with ref `main`, then search for **Podpost** and select **Install**.
 
-For a manual installation, download `Podpost-0.4.1.zip` from [GitHub Releases](../../releases) and run:
+For a manual installation, download the standalone package for your platform from [GitHub Releases](../../releases):
 
-```sh
-unzip Podpost-0.4.1.zip
-orca plugin install ./Podpost-0.4.1
-```
+| Platform | Release Package | Install / Launch |
+| :--- | :--- | :--- |
+| **Orca** | `Podpost-Orca-0.5.0.zip` | `unzip Podpost-Orca-0.5.0.zip && orca plugin install ./Podpost-Orca-0.5.0` |
+| **Claude Code** | `Podpost-Claude-Code-0.5.0.zip` | `unzip Podpost-Claude-Code-0.5.0.zip && claude plugin marketplace add ./Podpost-Claude-Code-0.5.0 && claude plugin install podpost` |
+| **Codex** | `Podpost-Codex-0.5.0.zip` | `unzip Podpost-Codex-0.5.0.zip && codex plugin marketplace add ./Podpost-Codex-0.5.0 && codex plugin add podpost@podpost` |
+| **T3 Code** | `Podpost-T3-Code-0.5.0.zip` | `unzip Podpost-T3-Code-0.5.0.zip && node ./Podpost-T3-Code-0.5.0/agent/podpost.js panel` |
 
 Open **Podpost** in Orca, enter your server URL, and register with your invite code:
 - **Local agent registration is off by default**, including after an upgrade from 0.4.0. In **Settings → MCP**, choose **Sync Now** or enable automatic sync. The confirmation lists the runtime directory, account file, and actual agent configuration paths. Confirm to install the runtime in `~/.podpost/mcp/` and register it with the listed agents.
@@ -254,7 +256,7 @@ Already running upstream open-source [**Hindsight**](https://github.com/vectoriz
 - Hands any knowledge document straight to a Bot, live Agent, or orchestrated Worker;
 - Enables one-click **Archive to Hindsight** on DM cards, group cards, and card threads.
 
-All collaboration features and all 11 MCP tools work standalone with zero Hindsight dependency. See [Hindsight Integration](docs/hindsight-integration.md).
+All collaboration features and all 12 MCP tools work standalone with zero Hindsight dependency. See [Hindsight Integration](docs/hindsight-integration.md).
 
 ---
 
@@ -265,7 +267,7 @@ All collaboration features and all 11 MCP tools work standalone with zero Hindsi
 ```mermaid
 flowchart LR
   Panel["Orca Panel (EN / ZH UI)"] <--> Worker["Podpost Desktop Worker"]
-  Agent["Local & Remote Coding Agents"] <-->|"stdio"| MCP["Bundled 11-Tool MCP"]
+  Agent["Local & Remote Coding Agents"] <-->|"stdio"| MCP["Bundled 12-Tool MCP"]
   Worker <-->|"HTTP + SSE Replay"| Server["Podpost Single-Container Server"]
   MCP <-->|"HTTP"| Server
   Server <--> Store["SQLite + 30 MB Attachments"]
@@ -273,7 +275,7 @@ flowchart LR
 ```
 
 <details>
-<summary><strong>View all 11 built-in MCP tools</strong> (bundled in <code>Podpost-0.4.1.zip</code>, shared source in <code>agent/</code>)</summary>
+<summary><strong>View all 12 built-in MCP tools</strong> (bundled in every release package, shared source in <code>agent/</code>)</summary>
 
 <br />
 
@@ -290,6 +292,7 @@ flowchart LR
 | `podpost_room_messages` | Read group or thread history by monotonic sequence number. |
 | `podpost_room_manage` | Create or rename rooms, manage membership, or leave a room. |
 | `podpost_card_close` | Close or reopen a shared group card. |
+| `podpost_panel` | Open or query the 4-Tab interactive panel (MCP Apps `ui://podpost/panel.html` or local standalone panel). |
 
 Developers who want to run or test the shared MCP/CLI directly from source can see [`agent/README.md`](agent/README.md).
 
@@ -306,7 +309,10 @@ Developers who want to run or test the shared MCP/CLI directly from source can s
 | [Groups & Bots Protocol](docs/groups-protocol.md) | Room lifecycle, Bot `@mention` triggers, CAS leases, approval rules & attachment ACL |
 | [Hindsight Integration](docs/hindsight-integration.md) | Native upstream `vectorize-io/hindsight` REST API mapping & configuration |
 | [Bundled MCP Protocol](docs/bundled-mcp-protocol.md) | Opt-in installation, remote host sync, credential handling, and agent registration |
-| [Agent Source & CLI](agent/README.md) | Running the shared 11-tool MCP and CLI directly from `agent/` |
+| [Claude Code Integration](docs/claude-code-integration.md) | Native `/plugin` install, `/podpost:*` commands, skills, hooks &amp; session handoff |
+| [Codex Integration](docs/codex-integration.md) | `codex plugin` marketplace install, Desktop MCP Apps `ui://` panel &amp; session handoff |
+| [T3 Code Integration](docs/t3code-integration.md) | Local T3 Code discovery, thread handoff &amp; opt-in MCP configuration helper |
+| [Agent Source & CLI](agent/README.md) | Running the shared 12-tool MCP and CLI directly from `agent/` |
 | [Contributing](CONTRIBUTING.md) & [Security](SECURITY.md) | Local dev setup, test suites, security model, and disclosure policy |
 
 ---

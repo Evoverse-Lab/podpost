@@ -75,7 +75,7 @@ test('new stdio and CLI processes follow the active pointer, existing processes 
   const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\n'
   assert.equal(JSON.parse(execFileSync(process.execPath, [launcher], { env, input })).result.serverInfo.version, newVersion)
   assert.equal((await request(2, 'initialize')).serverInfo.version, oldVersion)
-  assert.equal((await request(3, 'tools/list')).tools.length, 11)
+  assert.equal((await request(3, 'tools/list')).tools.length, 12)
   const exited = once(old, 'exit')
   old.stdin.end()
   assert.equal((await exited)[0], 0)

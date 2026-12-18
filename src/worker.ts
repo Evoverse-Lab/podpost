@@ -12,6 +12,8 @@ import type { AgentSetupInfo, BackendConfig, BotAutoTriggerSettings, BotTriggerP
 import { agentSetup } from './agent-ui'
 import { OrcaBridge, OrcaCli, resolveOrcaCli, type SpawnLike } from './orca-bridge'
 import { OrcaAgents } from './orca-agents'
+import { OrcaAdapter } from './host/orca-adapter'
+import type { HostAdapter, HostAdapterCallbacks } from './host/types'
 import { McpBots } from './mcp-agents'
 import { McpRemote, type sshProcess } from './mcp-remote'
 import { McpService } from './mcp-service'
@@ -53,6 +55,10 @@ export type WorkerOptions = {
   /** Test seams: the platform's notification command and the platform itself. */
   nativeSpawn?: NativeSpawn
   platform?: NodeJS.Platform
+  /** Optional custom HostAdapter factory (e.g. CompositeAdapter in standalone daemon). */
+  createHostAdapter?: (callbacks: HostAdapterCallbacks, storage: OrcaWorkerApi['storage']) => HostAdapter
+  /** Always sync credentials to `~/.podpost/plugin-account/account.json` on login (used by standalone daemon). */
+  syncPluginAccount?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +102,8 @@ export class ContextDesk {
   drafts!: DraftService
   /** Cards handed to Orca bots and orchestration workers. */
   bridge!: OrcaBridge
+  /** Active host adapter (OrcaAdapter inside Orca; CompositeAdapter in standalone mode). */
+  host!: HostAdapter
   readonly agents: OrcaAgents
   readonly mcp: McpService
   private roomSession?: { rooms: RoomService; bots: BotRouter; presence: RoomPresenceQueries; enabled: boolean }
@@ -129,6 +137,10 @@ export class ContextDesk {
       account: {
         clear: () => account.clear(),
         write: async (credential, current) => {
+          if (options.syncPluginAccount) {
+            if (current()) account.write(credential.owner, credential.url, credential.token, credential.backend)
+            return
+          }
           await this.mcp.init()
           if (current()) this.mcp.writeAccount(credential.owner, credential.url, credential.token)
         }
@@ -187,7 +199,7 @@ export class ContextDesk {
 
   private configureLocal(scope: string) {
     this.messaging?.statuses.dispose()
-    this.bridge?.stop()
+    this.host?.stop()
     this.scope = scope
     const epoch = ++this.localEpoch
     const current = () => epoch === this.localEpoch
@@ -241,18 +253,16 @@ export class ContextDesk {
       resultWaitMs: options.resultWaitMs ?? RESULT_WAIT_MS,
       resultPollMs: options.resultPollMs ?? RESULT_POLL_MS
     })
-    this.bridge = new OrcaBridge({
-      cli: this.cli,
-      storage,
+    const hostCallbacks: HostAdapterCallbacks = {
       log: (message) => orca.log(message),
       me,
-      changed: (handoff) => { if (current()) orca.panels.post('orca.handoff.changed', handoff) },
-      systemLine: (threadId, text) => messaging.systemLine(threadId, text),
-      markHandled: async (owner, id) => {
+      onHandoffChanged: (handoff) => { if (current()) orca.panels.post('orca.handoff.changed', handoff) },
+      onSystemLine: (threadId, text) => messaging.systemLine(threadId, text),
+      onMarkHandled: async (owner, id) => {
         await this.ready
         await messaging.markHandled(owner, id, true, true)
       },
-      publishStatus: async (owner, h, delivered) => {
+      onPublishStatus: async (owner, h, delivered) => {
         const status = handoffUpdate(h, delivered)
         if (h.roomId) {
           if (current() && owner === me() && h.cardId && h.state === 'sent') {
@@ -261,13 +271,36 @@ export class ContextDesk {
         } else await messaging.statuses.publish(owner, h.cardId, h.threadId, status)
       },
       isIncomingCard: (owner, peer, id) => !!messaging.incomingCard(owner, peer, id),
-      deliver: (owner, handoff, incomingCard) => tasks.deliverHandoff(owner, handoff, incomingCard),
-      treeChanged: (tree) => {
+      onDeliver: (owner, handoff, incomingCard) => tasks.deliverHandoff(owner, handoff, incomingCard),
+      onTreeChanged: (tree) => {
         if (!current()) return
         orca.panels.post('orca.tree.changed', tree)
         if (this.ws === 'connected' && this.roomSession?.enabled) this.reportBots(tree)
       }
+    }
+    this.bridge = new OrcaBridge({
+      cli: this.cli,
+      storage,
+      log: hostCallbacks.log,
+      me: hostCallbacks.me,
+      changed: hostCallbacks.onHandoffChanged!,
+      systemLine: hostCallbacks.onSystemLine!,
+      markHandled: hostCallbacks.onMarkHandled!,
+      publishStatus: hostCallbacks.onPublishStatus,
+      isIncomingCard: hostCallbacks.isIncomingCard,
+      deliver: hostCallbacks.onDeliver!,
+      treeChanged: hostCallbacks.onTreeChanged
     })
+    this.host = options.createHostAdapter
+      ? options.createHostAdapter(hostCallbacks, storage)
+      : new OrcaAdapter({
+          bridge: this.bridge,
+          agents: this.agents,
+          sendTerminalText: async ({ terminalId, text, enter }) => {
+            const result = (await this.orca.host.call('terminal.sendText', { terminalId, text, enter })) as { accepted?: boolean } | null
+            return { accepted: result?.accepted === true }
+          }
+        })
   }
 
   private async activity(owner: string, key: string, at: number) {
@@ -291,7 +324,7 @@ export class ContextDesk {
     if (this.localDataReady) return
     await Promise.all([this.inbox.load(), this.messaging.init(), this.notices.init()])
     this.localDataReady = true
-    this.bridge.start()
+    this.host.start()
   }
 
   private makeLite(url: string, token: string | null, owner?: string) {
@@ -325,7 +358,8 @@ export class ContextDesk {
     const session = this.roomSession
     if (!session) return
     const report = session.bots.presence(tree).catch(error => {
-      if (this.lite && (error as { code?: string }).code === 'orca_cli_missing') return []
+      const code = (error as { code?: string }).code
+      if (this.lite && (code === 'orca_cli_missing' || code === 'unavailable')) return []
       throw error
     })
     void report.then(async bots => {
@@ -399,7 +433,7 @@ export class ContextDesk {
       bind: bot => bindLocalBot(bot, () => this.device.get(), hostname()), changed,
       log: line => this.orca.log(line)
     }, this.files)
-    const bots = new BotRouter(rooms, this.bridge, this.scopedStorage, () => this.device.get(),
+    const bots = new BotRouter(rooms, this.host, this.scopedStorage, () => this.device.get(),
       (title, body) => this.notices.notify(title, body), line => this.orca.log(line), changed)
     return { rooms, bots }
   }
@@ -555,11 +589,13 @@ export class ContextDesk {
     const text = truncateTerminalText(typeof input.text === 'string' ? input.text : '')
     if (!text.trim()) throw codedError('invalid_params', '卡片内容为空')
     const owner = input.cardId ? this.session.require() : null
-    const result = (await this.orca.host.call('terminal.sendText', {
-      terminalId,
-      text,
-      enter: input.enter === true
-    })) as { accepted?: boolean } | null
+    const result = this.host.sendToTerminal
+      ? await this.host.sendToTerminal({ terminalId, text, enter: input.enter === true, cardId: input.cardId, target: input.target })
+      : ((await this.orca.host.call('terminal.sendText', {
+          terminalId,
+          text,
+          enter: input.enter === true
+        })) as { accepted?: boolean } | null)
     if (result?.accepted && input.cardId && owner) {
       await this.messaging.markHandled(owner, input.cardId, true, true)
       const source = this.inbox.find(input.cardId)
@@ -585,7 +621,7 @@ export class ContextDesk {
     this.session.dispose()
     this.mcp.dispose()
     this.messaging.statuses.dispose()
-    this.bridge.stop()
+    this.host.stop()
     this.hindsight.dispose()
   }
 }
@@ -697,31 +733,36 @@ export function start(orca: OrcaWorkerApi, options: WorkerOptions = {}): Context
   })
   orca.panels.handle('orca.settings', async () => {
     await service.ready
-    return { ...(await service.bridge.settings()), notifications: service.notices.enabled }
+    const base = service.host.settings
+      ? await service.host.settings()
+      : { identity: null, workspaces: [], cli: { bin: 'orca', source: 'missing' as const, found: false } }
+    return { ...base, notifications: service.notices.enabled }
   })
   orca.panels.handle('orca.saveSettings', async (input) => {
     await service.ready
-    const result = await service.bridge.saveSettings(input)
+    const result = service.host.saveSettings ? await service.host.saveSettings(input) : { ok: true as const }
     if (typeof input?.notifications === 'boolean') await service.notices.setEnabled(input.notifications)
     return result
   })
-  orca.panels.handle('orca.testCli', () => service.bridge.testCli())
+  orca.panels.handle('orca.testCli', async () => service.host.testCli
+    ? service.host.testCli()
+    : { ok: false, command: 'orca status --json', output: '当前宿主未启用 Orca CLI' })
   orca.panels.handle('kb.banks', () => service.kb.banks())
   orca.panels.handle('kb.search', (input) => service.kb.search(input))
   orca.panels.handle('kb.page', (input) => service.kb.page(input))
   orca.panels.handle('kb.get', (input) => service.kb.get(input))
   orca.panels.handle('avatar.get', (input) => service.avatars.get(input.name))
   orca.panels.handle('terminal.send', (input) => service.sendToTerminal(input))
-  orca.panels.handle('orca.tree', (input) => service.bridge.tree(input?.refresh === true))
-  orca.panels.handle('orca.agents', input => service.agents.get(input))
-  orca.panels.handle('orca.handoffBot', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.bridge.handoffBot(input) })
-  orca.panels.handle('orca.startWorker', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.bridge.startWorker(input) })
-  orca.panels.handle('orca.handoffAgent', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.bridge.handoffAgent(input) })
-  orca.panels.handle('orca.canHandoff', async () => { await service.ready; return service.bridge.canHandoff() })
-  orca.panels.handle('orca.handoffs', async () => { await service.ready; return { handoffs: await service.bridge.handoffs() } })
+  orca.panels.handle('orca.tree', (input) => service.host.tree(input?.refresh === true))
+  orca.panels.handle('orca.agents', input => service.host.installedAgents(input))
+  orca.panels.handle('orca.handoffBot', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.host.handoffBot(input) })
+  orca.panels.handle('orca.startWorker', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.host.startWorker(input) })
+  orca.panels.handle('orca.handoffAgent', async (input) => { await service.ready; if ('roomId' in input || 'botTriggerId' in input) throw codedError('invalid_params', '群 Bot 需要有效触发记录'); return service.host.handoffAgent(input) })
+  orca.panels.handle('orca.canHandoff', async () => { await service.ready; return service.host.canHandoff() })
+  orca.panels.handle('orca.handoffs', async () => { await service.ready; return { handoffs: await service.host.handoffs() } })
   orca.events.on('agent.status.changed', async (event) => {
     await service.ready
-    service.bridge.noteStatus(event.terminalId)
+    service.host.noteStatus?.(event.terminalId)
     return service.tasks.onStatus(event).catch(error => orca.log(`task status: ${String(error)}`))
   })
   return service

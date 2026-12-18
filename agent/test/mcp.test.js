@@ -34,7 +34,10 @@ test('initialize, tools/list, tools/call and error mapping over real stdio', asy
   })
   assert.equal(init.result.protocolVersion, '2025-06-18')
   assert.equal(init.result.serverInfo.name, 'podpost')
-  assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } })
+  assert.deepEqual(init.result.capabilities, {
+    tools: { listChanged: false },
+    resources: { subscribe: false, listChanged: false }
+  })
   assert.match(init.result.instructions, /podpost_inbox/)
 
   mcp.request({ jsonrpc: '2.0', method: 'notifications/initialized' })
@@ -43,7 +46,8 @@ test('initialize, tools/list, tools/call and error mapping over real stdio', asy
   assert.deepEqual(list.result.tools.map(tool => tool.name), [
     'podpost_inbox', 'podpost_claim', 'podpost_release', 'podpost_status',
     'podpost_handled', 'podpost_reply', 'podpost_send',
-    'podpost_rooms', 'podpost_room_messages', 'podpost_room_manage', 'podpost_card_close'
+    'podpost_rooms', 'podpost_room_messages', 'podpost_room_manage', 'podpost_card_close',
+    'podpost_panel'
   ])
 
   const bad = await mcp.request(toolCall(3, 'podpost_status', { id: 'card-1' }))

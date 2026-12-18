@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "podpost": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/agent/mcp.js"
+      ]
+    }
+  }
+}

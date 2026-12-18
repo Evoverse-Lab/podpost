@@ -1,0 +1,42 @@
+{
+  "name": "podpost",
+  "version": "0.5.0",
+  "description": "Async team context cards, group Rooms, and embedded workspace panel for Codex.",
+  "author": {
+    "name": "Podpost"
+  },
+  "license": "MIT",
+  "keywords": [
+    "podpost",
+    "collaboration",
+    "context-cards",
+    "rooms",
+    "handoff",
+    "mcp",
+    "mcp-apps"
+  ],
+  "skills": "./plugins/codex/skills/",
+  "mcpServers": "./plugins/codex/.mcp.json",
+  "hooks": "./plugins/codex/hooks/hooks.json",
+  "interface": {
+    "displayName": "Podpost",
+    "shortDescription": "Team context cards, Rooms & embedded panel for Codex",
+    "longDescription": "Receive, claim, and reply to team context cards and group Rooms directly inside Codex Desktop and Codex CLI with a zero-dependency MCP server and embedded workspace panel.",
+    "developerName": "Podpost",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Check my unread Podpost inbox cards",
+      "Open the Podpost workspace panel",
+      "List my active Podpost group rooms"
+    ],
+    "brandColor": "#123A4D",
+    "composerIcon": "./plugins/codex/assets/podpost-icon.svg",
+    "logo": "./plugins/codex/assets/podpost-logo.svg",
+    "screenshots": []
+  }
+}

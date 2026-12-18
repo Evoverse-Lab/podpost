@@ -22,7 +22,9 @@ const COMMANDS = {
   'room-manage': { positional: 0, values: { action: 'string', name: 'string', usernames: 'json', username: 'string', bots: 'json' }, required: ['action'] },
   'card-close': { positional: 1, booleans: ['reopen'], required: ['room-id'] },
   whoami: { positional: 0 },
-  doctor: { positional: 0 }
+  doctor: { positional: 0 },
+  panel: { positional: 0, values: { port: 'int' }, booleans: ['no-open', 'stop', 'status', 'foreground'] },
+  't3code-mcp': { positional: 0, optionalPositional: true, values: { consent: 'string', 't3-dir': 'string' }, repeat: ['target'], booleans: ['preview', 'install', 'uninstall'] }
 }
 
 for (const command of ['inbox', 'claim', 'release', 'status', 'handled', 'reply', 'send', 'room-messages', 'room-manage', 'card-close']) {
@@ -94,7 +96,9 @@ function parseArgs(argv) {
     else if (values[key] !== undefined) throw usageError(`--${name} 只能给出一次`)
     else values[key] = value
   }
-  if (positionals.length !== spec.positional) {
+  if (spec.optionalPositional) {
+    if (positionals.length > 1) throw usageError(`${command} 最多接受一个子命令参数`)
+  } else if (positionals.length !== spec.positional) {
     throw usageError(spec.positional ? `${command} 需要参数 <id>` : `${command} 不接受位置参数`)
   }
   if (spec.positional && !positionals[0]) throw usageError(`${command} 需要参数 <id>`)
@@ -128,6 +132,8 @@ function usageText() {
     '  群发卡可用 --room-id ID 或 --to-list JSON，负责人和提及使用 --assignees / --mentions JSON。',
     '  whoami                                                显示后端、URL、agent、host（不显示 token）',
     '  doctor                                                探活',
+    '  panel [--port N] [--no-open] [--status] [--stop]      启动或管理本地 4-Tab 独立面板守护进程',
+    '  t3code-mcp [preview | install --consent ID | uninstall]        Opt-in 管理 T3 Code MCP 配置',
     '',
     '环境变量：PODPOST_URL、PODPOST_TOKEN、PODPOST_AGENT、',
     '          PODPOST_HOST、PODPOST_WORKSPACE、PODPOST_OWNER。',

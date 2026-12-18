@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { HANDOFF_CARD_LIMIT } from './card-text'
-import type { OrcaBridge } from './orca-bridge'
+import type { BotHostBridge } from './host/types'
 import { handoffUpdate } from './card-status'
 import { BOT_TRIGGER_RENEW_MS, BOT_TRIGGER_TTL_MS, type BotMember, type BotTriggerQuery, type BotTriggerPage, type BotTriggerRecord,
   type OrcaHandoff, type OrcaTree, type Room, type RoomMessage, type PresenceBot } from './protocol'
@@ -44,7 +44,7 @@ export class BotRouter {
   private readonly reminded = new Set<string>()
   private readonly renewing = new Map<string, ReturnType<typeof setInterval>>()
   private stopped = false
-  constructor(private readonly rooms: RoomService, private readonly bridge: OrcaBridge,
+  constructor(private readonly rooms: RoomService, private readonly bridge: BotHostBridge,
     private readonly storage: OrcaWorkerApi['storage'], private readonly device: () => Promise<string>,
     private readonly notify: (title: string, body: string) => Promise<void>, private readonly log: (line: string) => void,
     private readonly changed: (roomId: string) => void) {}
@@ -175,13 +175,22 @@ export class BotRouter {
     this.watch(lease)
     try {
       const content = roomContext(room, bot, message, history, files)
+      const title = (message.card?.title || room.name).slice(0, 120)
       this.rooms.check()
-      await this.bridge.handoffBot({
-        roomId, replyToMessageId: messageId, botTriggerId: triggerId, senderBotId: bot.id,
-        threadId: 'room:' + roomId, bot: bot.botName, host: bot.host, mode: 'process', autoSend: true,
-        ...(message.type === 'card' && { cardId: message.id }),
-        card: { title: (message.card?.title || room.name).slice(0, 120), content, tags: [] }
-      })
+      if (this.bridge.handleBotTrigger) {
+        await this.bridge.handleBotTrigger({
+          roomId, roomName: room.name, replyToMessageId: messageId, botTriggerId: triggerId, senderBotId: bot.id,
+          botName: bot.botName, agent: bot.agent, host: bot.host, title, content,
+          ...(message.type === 'card' && { cardId: message.id })
+        })
+      } else {
+        await this.bridge.handoffBot({
+          roomId, replyToMessageId: messageId, botTriggerId: triggerId, senderBotId: bot.id,
+          threadId: 'room:' + roomId, bot: bot.botName, host: bot.host, mode: 'process', autoSend: true,
+          ...(message.type === 'card' && { cardId: message.id }),
+          card: { title, content, tags: [] }
+        })
+      }
     } catch (error) {
       this.stopRenew(triggerId)
       const code = (error as {code?: string}).code

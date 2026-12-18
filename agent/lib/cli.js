@@ -64,6 +64,22 @@ async function main(argv) {
     process.stdout.write(usageText() + '\n群聊命令使用 Podpost Server API 2。\n')
     return EXIT.ok
   }
+  if (parsed.command === 'panel') {
+    try {
+      const daemon = require('../panel-daemon.cjs')
+      return await daemon.runPanelCli(argv.slice(1))
+    } catch (error) {
+      return fail(error, parsed.flags.json)
+    }
+  }
+  if (parsed.command === 't3code-mcp') {
+    try {
+      const daemon = require('../panel-daemon.cjs')
+      return await daemon.runT3CodeMcpCli(argv.slice(1))
+    } catch (error) {
+      return fail(error, parsed.flags.json)
+    }
+  }
   try {
     const actions = createActions(loadConfig())
     const result = await dispatch(actions, parsed)
