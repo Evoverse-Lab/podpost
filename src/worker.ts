@@ -19,7 +19,7 @@ import { McpRemote, type sshProcess } from './mcp-remote'
 import { McpService } from './mcp-service'
 import { handoffUpdate } from './card-status'
 import { WorkStore } from './work-store'
-import { InboxStore } from './inbox'
+import { InboxCheckpoint, InboxStore } from './inbox'
 import { TokenStore } from './token-store'
 import { AvatarCache } from './avatar'
 import { HiddenConversations, LiteHiddenPreferenceSync } from './hidden-conversations'
@@ -43,6 +43,8 @@ const RESULT_POLL_MS = 1_500
 /** Test seams: `start(orca, options)` injects fakes; Orca calls `activate(orca)` with none. */
 export type WorkerOptions = {
   accountHome?: string
+  /** Orca bounds the size of each storage value. Its desktop uses a private inbox file. */
+  fileInbox?: boolean
   liteFetchImpl?: LiteFetch
   /** Test seams: shorten the post-done result-file wait and its poll interval. */
   resultWaitMs?: number
@@ -197,7 +199,7 @@ export class ContextDesk {
     }).catch(() => orca.log('MCP 启动同步失败'))
   }
 
-  private configureLocal(scope: string) {
+  private configureLocal(scope: string, device?: string) {
     this.messaging?.statuses.dispose()
     this.host?.stop()
     this.scope = scope
@@ -207,9 +209,11 @@ export class ContextDesk {
     const { orca, options } = this
     const storage = this.scopedStorage = accountStorage(orca.storage, scope)
     const scopedOrca = { ...orca, storage }
-    this.inbox = new InboxStore(scopedOrca)
+    const accountHome = options.accountHome ?? join(homedir(), '.podpost')
+    const checkpoint = device ? new InboxCheckpoint(accountHome, device, scope) : undefined
+    this.inbox = new InboxStore(storage, checkpoint)
     this.work = new WorkStore(scopedOrca)
-    this.files = new Attachments(scope ? join(options.accountHome ?? join(homedir(), '.podpost'), 'outbox', scope) : undefined)
+    this.files = new Attachments(scope ? join(accountHome, 'outbox', scope) : undefined)
     this.hidden = new HiddenConversations(storage, {
       changed: value => { if (current()) orca.panels.post('conversations.changed', value) },
       persist: owner => {
@@ -319,7 +323,8 @@ export class ContextDesk {
     const scope = config && username ? accountScope(config, username) : ''
     if (scope !== this.scope) {
       this.localDataReady = false
-      this.configureLocal(scope)
+      const device = scope && this.options.fileInbox ? await this.device.get() : undefined
+      this.configureLocal(scope, device)
     }
     if (this.localDataReady) return
     await Promise.all([this.inbox.load(), this.messaging.init(), this.notices.init()])
@@ -769,7 +774,7 @@ export function start(orca: OrcaWorkerApi, options: WorkerOptions = {}): Context
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  active = start(orca)
+  active = start(orca, { fileInbox: true })
 }
 
 export function deactivate(): void {

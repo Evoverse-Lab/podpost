@@ -11,6 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { hostError, mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { accountScope } from './backend'
+import { InboxCheckpoint, InboxStore } from './inbox'
 import { LiteClient, ServerStream, defaultFetch } from './lite-client'
 import { start, type ContextDesk, type WorkerOptions } from './worker'
 import { installer } from './mcp-installer'
@@ -100,6 +102,60 @@ async function stage(desk: Awaited<ReturnType<typeof desktop>>, owner: string) {
   const hash = createHash('sha256').update(bytes).digest('hex')
   return { id, size: bytes.length, name: 'fixture.txt', mime: 'text/plain', hash }
 }
+
+test('Orca sends and checkpoints DM history beyond its per-value storage limit', async () => {
+  const server = await realLite()
+  const client = new LiteClient(server.url, null)
+  await client.register({ invite: server.invite(), username: 'alice', password })
+  await client.register({ invite: server.invite(), username: 'bob', password })
+  const { token } = await client.login({ username: 'alice', password })
+  const backend = { backend: 'lite' as const, serverUrl: server.url }
+  const scope = accountScope(backend, 'alice')
+  const legacyKey = 'account:' + scope + ':chat'
+  const device = randomUUID()
+  const messages = Array.from({ length: 4 }, (_, index) => ({
+    id: randomUUID(), threadId: 'bob', from: 'bob', to: 'alice', type: 'text',
+    text: '旧'.repeat(21_000), at: index + 1, read: true
+  }))
+  const legacy = { messages, unread: 0, marks: {}, notified: [] }
+  const quota = 256 * 1024
+  const text = '新'.repeat(4_000)
+  assert(Buffer.byteLength(JSON.stringify(legacy)) < quota)
+  assert(Buffer.byteLength(JSON.stringify(legacy)) + Buffer.byteLength(text) > quota)
+  const host = mockHost({ storage: {
+    username: 'alice', 'session.backend': backend, 'relay-device-id': device, [legacyKey]: legacy
+  }, secrets: { podpost_token: token } })
+  let storage: OrcaWorkerApi['storage']
+  const desk = await desktop(host, { fileInbox: true }, api => {
+    storage = { ...api.storage, set: async (key, value) => {
+      if (Buffer.byteLength(JSON.stringify(value)) > quota) throw hostError('action_failed', 'value exceeds 262144 bytes')
+      return api.storage.set(key, value)
+    } }
+    return { ...api, storage }
+  })
+  try {
+    await eventually(async () => (await desk.worker.request('session.get')).ws === 'connected', 'Lite SSE did not connect')
+    const id = randomUUID()
+    await desk.worker.request('message.send', { to: 'bob', id, text })
+    await eventually(async () => (await desk.worker.request('chat.list')).messages.some(
+      message => message.id === id && message.sendState === 'sent'
+    ), 'DM did not reach sent state')
+    const recipient = await client.login({ username: 'bob', password })
+    const recipientClient = new LiteClient(server.url, recipient.token)
+    const received = (await recipientClient.messages()).messages.find(message => message.id === id)
+    assert.equal(received?.text, text)
+    assert.equal(received?.from, 'alice')
+    assert.equal(received?.to, 'bob')
+    const reopened = new InboxStore(storage!, new InboxCheckpoint(desk.accountHome, device, scope))
+    await reopened.load()
+    assert.equal(reopened.find(id)?.sendState, 'sent')
+    assert.deepEqual(reopened.messages.filter(message => message.id !== id), messages)
+    assert.deepEqual(host.data().storage[legacyKey], legacy)
+  } finally {
+    await desk.close()
+    await server.close()
+  }
+})
 
 test('desktop Lite logs in against SQLite, synchronizes DM cards and attachments, and isolates servers', async () => {
   const first = await realLite()
