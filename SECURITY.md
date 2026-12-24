@@ -26,6 +26,6 @@ Remote SSH sync is off by default. The preview identifies the paired environment
 | Podpost SQLite and attachment volume | Committed messages, cards, membership data and bound files persist in the data volume. Unclaimed uploads and abandoned parts are eligible for cleanup after 24 hours. SSE replay events are kept for seven days, after which an old cursor requires a baseline refresh. |
 | Podpost identity | Stores salted scrypt password hashes and digests of invite codes and session tokens. Logout invalidates the corresponding server session. Protect the volume and backups with host access controls. |
 | Optional Hindsight | Its operator controls bank permissions, credentials, backups and deletion. Archiving writes selected card content to that bank. |
-| Desktop and Agents | A desktop cache, an Agent transcript, a downloaded file and an archived knowledge document are separate copies. Coordinate deletion and retention with their respective operators. |
+| Desktop and Agents | Orca direct-message cache and pending sends are stored per device and account in private files under `~/.podpost/orca-inbox/`. A desktop cache, an Agent transcript, a downloaded file and an archived knowledge document are separate copies. Coordinate deletion and retention with their respective operators. |
 
 Use encrypted transport off the local machine, limit access to persistent volumes, and take consistent database and file backups. Configure access-log redaction on the reverse proxy and services, including authorization headers, MCP sessions and message bodies.

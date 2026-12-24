@@ -1,5 +1,7 @@
 // Local Podpost chat history and durable outbox.
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { installer } from './mcp-installer'
 import type { CardStatus, ChatMessage, Handled } from './protocol'
 /** orca.storage key of the stored chat. */
 const CHAT_KEY = 'chat'
@@ -8,8 +10,32 @@ const CHAT_LIMIT = 500
 /** Private auto-return checkpoint, persisted with the outbox. */
 export type OutboxMessage = ChatMessage & { handleOnDelivery?: string; deliveryLine?: string }
 
-// ---------------------------------------------------------------------------
-// Chat store: all threads in one array, persisted in orca.storage
+// Orca's per-value quota is smaller than a valid chat snapshot. Keep each
+// account's history, marks and durable outbox in one atomically replaced file.
+export class InboxCheckpoint {
+  private readonly directory: string
+  private readonly file: string
+
+  constructor(private readonly home: string, device: string, scope: string) {
+    this.directory = join(home, 'orca-inbox')
+    this.file = join(this.directory, installer.sha(JSON.stringify([device, scope])) + '.json')
+  }
+
+  read(): unknown {
+    if (!installer.directory(this.home, false, 0o022) || !installer.directory(this.directory, false)) return
+    const bytes = installer.read(this.file, 0o077, true, Infinity)
+    if (bytes === undefined) return
+    const snapshot = JSON.parse(bytes.toString('utf8'))
+    if (!Array.isArray(snapshot?.messages)) throw new Error('Podpost 私聊存档格式无效')
+    return snapshot
+  }
+
+  write(snapshot: string): void {
+    installer.directory(this.home, true, 0o022)
+    installer.directory(this.directory, true)
+    installer.atomic(this.file, snapshot)
+  }
+}
 
 export class InboxStore {
   messages: ChatMessage[] = []
@@ -20,10 +46,12 @@ export class InboxStore {
   /** Serializes writes so an older write can never overwrite a newer state. */
   private writing: Promise<void> = Promise.resolve()
 
-  constructor(private readonly orca: OrcaWorkerApi) {}
+  constructor(private readonly storage: OrcaWorkerApi['storage'], private readonly checkpoint?: InboxCheckpoint) {}
 
   async load(): Promise<void> {
-    const raw = await this.orca.storage.get(CHAT_KEY)
+    const saved = this.checkpoint?.read()
+    // Keep the legacy checkpoint available when rolling back to an older plugin.
+    const raw = saved === undefined ? await this.storage.get(CHAT_KEY) : saved
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
     const stored = raw as { messages?: unknown; marks?: Record<string, Handled>; notified?: string[] }
     this.notified = new Set(stored.notified ?? [])
@@ -199,7 +227,11 @@ export class InboxStore {
     // failed write does not poison the chain for the next one.
     this.writing = this.writing
       .catch(() => {})
-      .then(() => this.orca.storage.set(CHAT_KEY, { messages: this.messages, unread: this.unread, marks: this.marks, notified: [...this.notified] }))
+      .then(() => {
+        const snapshot = { messages: this.messages, unread: this.unread, marks: this.marks, notified: [...this.notified] }
+        if (this.checkpoint) return this.checkpoint.write(JSON.stringify(snapshot))
+        return this.storage.set(CHAT_KEY, snapshot)
+      })
     return this.writing
   }
 }
