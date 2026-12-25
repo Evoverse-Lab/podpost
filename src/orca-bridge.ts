@@ -11,7 +11,17 @@ import type { Readable } from 'node:stream'
 import type { JsonValue } from 'orca/worker'
 import type { CardHandoffInput, OrcaCliInfo, OrcaHandoff, OrcaHost, OrcaIdentityInfo, OrcaSettings, OrcaTree } from './protocol'
 import { contextText, defaultHandoffMode, HANDOFF_CARD_LIMIT, kbHandoffText, truncateTerminalText } from './card-text'
+import { putBestEffortCache, putCriticalJson, truncateUtf8 } from './bounded-storage'
 import { classifyFailure, failureLabel, replyFailure } from './handoff-failure'
+import { handoffDeliveryId } from './idempotency'
+import {
+  compactCompletedHandoff,
+  HANDOFFS_ACTIVE_BUDGET,
+  HANDOFFS_ACTIVE_KEY,
+  HANDOFFS_RECENT_BUDGET,
+  HANDOFFS_RECENT_KEY,
+  HANDOFFS_RECENT_LIMIT
+} from './storage-migration'
 import { normalizeCard } from './work-store'
 import { OrcaTreeSource, homeChat } from './orca-tree'
 import { windowsCliPaths } from './windows-cli'
@@ -41,6 +51,8 @@ const IDENTITY_RUN_KEY = 'orca-identity-run'
 /** Objective that marks a Run as Podpost's own, including its remote mirror. */
 const RUN_OBJECTIVE = 'Podpost 交接回信'
 const HANDOFFS_KEY = 'orca-handoffs'
+export const MAX_DELIVERY_ATTEMPTS = 5
+const DELIVERY_BACKOFF_BASE_MS = 20_000
 const LOCAL: OrcaHost = { kind: 'local' }
 
 type Rec = Record<string, unknown>
@@ -639,37 +651,102 @@ export type HandoffEntry = {
   report?: string
   /** True once the result was sent back or drafted: never twice. */
   delivered?: boolean
+  /** Deterministic UUIDv5 delivery id bound on handoff creation. */
+  deliveryId?: string
+  /** Explicit delivery lifecycle state. */
+  deliveryState?: 'pending' | 'delivered' | 'failed'
+  /** Number of failed auto-delivery attempts (capped at MAX_DELIVERY_ATTEMPTS). */
+  deliveryAttempts?: number
+  /** Earliest timestamp (ms) for the next auto-delivery retry. */
+  nextDeliveryAt?: number
   /** Verified when dispatched, before a long job can outlive the inbox transcript. */
   incomingCard?: true
   /** A successful context delivery still needs its local card marked. */
   markPending?: boolean
 }
 
-/** Handoff entries in orca.storage; writes run one at a time. */
+function isEntryActive(entry: HandoffEntry): boolean {
+  if (entry.delivered || entry.deliveryState === 'failed' || entry.deliveryState === 'delivered') return false
+  if (entry.handoff.roomId) return true
+  return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || !!entry.handoff.result)
+}
+
+function compactActiveEntry(entry: HandoffEntry): HandoffEntry {
+  const next: HandoffEntry = { ...entry, handoff: { ...entry.handoff } }
+  // Never store the same body twice in both `report` and `handoff.result`.
+  if (next.handoff.result && next.report) delete next.report
+  if (typeof next.handoff.error === 'string' && Buffer.byteLength(next.handoff.error, 'utf8') > 2048) {
+    next.handoff.error = truncateUtf8(next.handoff.error, 2048)
+  }
+  return next
+}
+
+function pruneActiveEntries(entries: HandoffEntry[]): HandoffEntry[] | null {
+  if (!entries.length) return null
+  // First strip large cached result/report bodies from active entries if they threaten the 64 KiB budget.
+  let shrunk = false
+  const trimmed = entries.map(entry => {
+    const h = { ...entry.handoff }
+    const next: HandoffEntry = { ...entry, handoff: h }
+    if (typeof next.report === 'string' && Buffer.byteLength(next.report, 'utf8') > 1024) {
+      next.report = truncateUtf8(next.report, 1024)
+      shrunk = true
+    }
+    if (typeof h.result === 'string' && Buffer.byteLength(h.result, 'utf8') > 4096) {
+      h.result = truncateUtf8(h.result, 4096)
+      shrunk = true
+    }
+    return next
+  })
+  if (shrunk) return trimmed
+  if (entries.length > 1) return entries.slice(1)
+  return null
+}
+
+/** Handoff entries split into Tier 1 active (`handoffs:active:v2` <= 64 KiB) and
+ *  Tier 2 recent compact summaries (`handoffs:recent:v2` <= 32 KiB); writes run one at a time. */
 export class HandoffStore {
   private tail: Promise<unknown> = Promise.resolve()
 
-  constructor(private readonly storage: KeyValueStore) {}
+  constructor(private readonly storage: KeyValueStore, private readonly log?: (message: string) => void) {}
 
   async list(): Promise<HandoffEntry[]> {
     await this.tail
-    return this.read()
+    const { active, recent } = await this.readBuckets()
+    const merged = new Map<string, HandoffEntry>()
+    for (const item of recent) merged.set(item.handoff.id, item)
+    for (const item of active) merged.set(item.handoff.id, item)
+    return [...merged.values()]
   }
 
   put(entry: HandoffEntry): Promise<void> {
     const write = this.tail.then(async () => {
-      const entries = await this.read()
-      const index = entries.findIndex((item) => item.handoff.id === entry.handoff.id)
-      if (index < 0) entries.push(entry)
-      else entries[index] = entry
-      await this.storage.set(HANDOFFS_KEY, entries as unknown as JsonValue)
+      const { active, recent } = await this.readBuckets()
+      const nextActive = active.filter(item => item.handoff.id !== entry.handoff.id)
+      const nextRecent = recent.filter(item => item.handoff.id !== entry.handoff.id)
+      if (isEntryActive(entry)) {
+        nextActive.push(compactActiveEntry(entry))
+      } else {
+        nextRecent.unshift(compactCompletedHandoff(entry))
+      }
+      nextRecent.sort((a, b) => (b.handoff.updatedAt ?? b.handoff.at) - (a.handoff.updatedAt ?? a.handoff.at))
+      const cappedRecent = nextRecent.slice(0, HANDOFFS_RECENT_LIMIT)
+
+      await putCriticalJson(this.storage, HANDOFFS_ACTIVE_KEY, nextActive, {
+        maxBytes: HANDOFFS_ACTIVE_BUDGET,
+        prune: pruneActiveEntries
+      })
+      await putBestEffortCache(this.storage, HANDOFFS_RECENT_KEY, cappedRecent, {
+        maxBytes: HANDOFFS_RECENT_BUDGET,
+        evict: list => (list.length > 0 ? list.slice(0, list.length - 1) : null),
+        log: this.log
+      })
     })
     this.tail = write.catch(() => {})
     return write
   }
 
-  private async read(): Promise<HandoffEntry[]> {
-    const stored = await this.storage.get(HANDOFFS_KEY)
+  private normalizeEntries(stored: unknown): HandoffEntry[] {
     const entries = Array.isArray(stored) ? (stored as HandoffEntry[]).filter(item => rec(item)?.handoff) : []
     // Earlier versions stored provider replies wrapped by Orca as successful results.
     for (const { handoff } of entries) {
@@ -682,6 +759,28 @@ export class HandoffStore {
       delete handoff.result
     }
     return entries
+  }
+
+  private async readBuckets(): Promise<{ active: HandoffEntry[]; recent: HandoffEntry[] }> {
+    const [rawActive, rawRecent] = await Promise.all([
+      this.storage.get(HANDOFFS_ACTIVE_KEY).catch(() => null),
+      this.storage.get(HANDOFFS_RECENT_KEY).catch(() => null)
+    ])
+    if (rawActive !== null || rawRecent !== null) {
+      return {
+        active: this.normalizeEntries(rawActive),
+        recent: this.normalizeEntries(rawRecent)
+      }
+    }
+    // Transparent fallback for direct unit tests or pre-migration storage.
+    const legacy = this.normalizeEntries(await this.storage.get(HANDOFFS_KEY).catch(() => null))
+    const active: HandoffEntry[] = []
+    const recent: HandoffEntry[] = []
+    for (const entry of legacy) {
+      if (isEntryActive(entry)) active.push(entry)
+      else recent.push(entry)
+    }
+    return { active, recent }
   }
 }
 
@@ -769,7 +868,11 @@ export type BridgeDeps = {
   /** Sends a real result back (autoSend) or files it as a draft. */
   markHandled: (owner: string, id: string) => Promise<void>
   isIncomingCard?: (owner: string, peer: string, id: string) => boolean
-  deliver: (owner: string, handoff: OrcaHandoff, incomingCard?: boolean) => Promise<void>
+  deliver: (owner: string, handoff: OrcaHandoff, incomingCard?: boolean, deliveryId?: string) => Promise<void>
+  /** Fallback called after MAX_DELIVERY_ATTEMPTS auto-return failures to file a manual draft. */
+  deliverFallbackDraft?: (owner: string, handoff: OrcaHandoff, reason: string) => Promise<void>
+  /** Test seam: base backoff (ms) between auto-return delivery retries. */
+  deliveryBackoffMs?: number
   /** The cached tree changed: background activity landed, or a refresh rebuilt it. */
   treeChanged?: (tree: OrcaTree) => void
   /** Test seam: identity-probe a CLI candidate instead of spawning it. */
@@ -783,6 +886,8 @@ export class OrcaBridge {
   readonly trees: OrcaTreeSource
   readonly store: HandoffStore
   private readonly now: () => number
+  /** In-memory guard preventing same-process re-delivery even if storage.set fails after deliver(). */
+  private readonly deliveredIds = new Set<string>()
   private timer: ReturnType<typeof setInterval> | null = null
   private polling: Promise<void> | null = null
   /** Coalesces status bursts into one activity refresh. */
@@ -795,7 +900,7 @@ export class OrcaBridge {
     // The tree's `self` marker needs the identity workspace, which is chosen asynchronously;
     // it stays unmarked until the settings page or a handoff has picked one.
     this.trees = new OrcaTreeSource(deps.cli, '', this.now, deps.log, deps.treeChanged ?? (() => {}))
-    this.store = new HandoffStore(deps.storage)
+    this.store = new HandoffStore(deps.storage, deps.log)
   }
 
   /** Applies a saved CLI path, picks the identity workspace and opens its terminal; the
@@ -904,9 +1009,12 @@ export class OrcaBridge {
   }
 
   private open(entry: HandoffEntry): boolean {
+    if (entry.delivered || entry.deliveryState === 'failed' || entry.deliveryState === 'delivered' || this.deliveredIds.has(entry.handoff.id)) {
+      return false
+    }
     // A failed handoff that still has a report must stay open until it is delivered.
-    if (entry.handoff.roomId) return !entry.delivered
-    return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || (!!entry.handoff.result && !entry.delivered))
+    if (entry.handoff.roomId) return true
+    return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || !!entry.handoff.result)
   }
 
   /** Starts the 20s fallback heartbeat when an unfinished handoff exists; otherwise stops it. */
@@ -1160,6 +1268,7 @@ export class OrcaBridge {
 
   private async record(entry: HandoffEntry, line: string): Promise<OrcaHandoff> {
     const { handoff } = entry
+    entry.deliveryId ??= handoffDeliveryId(handoff.id)
     if (!handoff.kbSource && handoff.autoSend && !handoff.roomId && handoff.cardId && this.deps.isIncomingCard?.(entry.owner, handoff.threadId, handoff.cardId)) {
       entry.incomingCard = true
     }
@@ -1230,16 +1339,37 @@ export class OrcaBridge {
       else await this.advanceWorker(next, mail)
     }
     const h = next.handoff
+    next.deliveryId ??= handoffDeliveryId(h.id)
     const moved = h.state !== before.state || h.result !== before.result || h.error !== before.error || h.failureKind !== before.failureKind
     if (moved) h.updatedAt = this.now()
     const roomTerminal = h.roomId && ['done', 'failed', 'stalled'].includes(h.state)
-    const deliver = (roomTerminal || (h.state === 'done' || h.state === 'failed') && !!h.result) && !next.delivered && this.deps.me() === next.owner
+    const alreadyDelivered = !!next.delivered || next.deliveryState === 'delivered' || next.deliveryState === 'failed' || this.deliveredIds.has(h.id)
+    const readyToRetry = (next.nextDeliveryAt ?? 0) <= this.now()
+    const deliver = (roomTerminal || (h.state === 'done' || h.state === 'failed') && !!h.result) && !alreadyDelivered && readyToRetry && this.deps.me() === next.owner
     if (deliver) {
       try {
-        await this.deps.deliver(next.owner, h, next.incomingCard)
+        await this.deps.deliver(next.owner, h, next.incomingCard, next.deliveryId)
+        this.deliveredIds.add(h.id)
         next.delivered = true
+        next.deliveryState = 'delivered'
+        delete next.nextDeliveryAt
       } catch (error) {
-        this.deps.log(`orca deliver ${h.id}: ${String(error)}`)
+        const attempts = (next.deliveryAttempts ?? 0) + 1
+        next.deliveryAttempts = attempts
+        this.deps.log(`orca deliver ${h.id} (attempt ${attempts}/${MAX_DELIVERY_ATTEMPTS}): ${String(error)}`)
+        if (attempts >= MAX_DELIVERY_ATTEMPTS) {
+          this.deliveredIds.add(h.id)
+          next.delivered = true
+          next.deliveryState = 'failed'
+          delete next.nextDeliveryAt
+          await this.deps.deliverFallbackDraft?.(next.owner, h, error instanceof Error ? error.message : String(error)).catch(
+            fallbackError => this.deps.log(`orca fallback draft ${h.id}: ${String(fallbackError)}`)
+          )
+        } else {
+          const base = this.deps.deliveryBackoffMs ?? DELIVERY_BACKOFF_BASE_MS
+          next.deliveryState = 'pending'
+          next.nextDeliveryAt = this.now() + base * 2 ** (attempts - 1)
+        }
       }
     }
     if (JSON.stringify(next) === JSON.stringify(entry)) return

@@ -10,7 +10,7 @@ import { agentScope, AgentSelection } from './state/agent-selection'
 import { DragController } from './drag'
 import { availableTabs, nextPrimaryTab, type Conversation } from './state/conversations'
 import { contactsView, messagesView } from './views/conversations'
-import { credentialsBanner, inlineNotice } from './views/notice'
+import { credentialsBanner, inlineNotice, upgradeBanner } from './views/notice'
 import { welcomeView } from './views/account-connection'
 import { archiveDialog } from './views/archive'
 import { positionMenu } from './views/menu'
@@ -123,12 +123,13 @@ export class App implements AppContext {
   }
 
   confirmSendCard(payload: DragCard, peer: string): void {
+    const id = crypto.randomUUID()
     this.store.ui.ask({
       title: t('发送卡片'),
       body: t("把《{0}》发给 {1}？发送后会实时通知对方。", payload.card.title, peer),
       confirmLabel: t('发送'),
       run: async () => {
-        await this.store.chat.sendCard(peer, payload.card)
+        await this.store.chat.sendCard(peer, payload.card, id)
         this.toast(t("已发送给 {0}", peer))
       }
     })
@@ -494,6 +495,7 @@ export class App implements AppContext {
 
     const credentials = s.backend !== null && (s.tab !== 'settings' || this.store.settings.page !== 'home' || this.store.ui.reviewing)
       ? credentialsBanner(this.store) : null
+    const upgrade = s.backend !== null ? upgradeBanner(this) : null
     const alert = s.alert
       ? h(
           'div',
@@ -536,7 +538,7 @@ export class App implements AppContext {
     const drops = dropSheet(this, this.drag.dragging)
     const dialog = dialogView(this) ?? archiveDialog(this)
     const toast = toastView(this)
-    return [top, credentials, alert, s.backend === null ? null : tabs, view, drops, dialog, toast].filter((node): node is HTMLElement => node !== null)
+    return [top, credentials, upgrade, alert, s.backend === null ? null : tabs, view, drops, dialog, toast].filter((node): node is HTMLElement => node !== null)
   }
 
   private screen(active: Conversation[]): HTMLElement {

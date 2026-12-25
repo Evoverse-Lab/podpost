@@ -9,9 +9,9 @@ const { join } = require('node:path')
 const { Store } = require('../../../server/store.js')
 const { Podpost } = require('../../../server/index.js')
 
-async function startLite(names = ['alice', 'bob']) {
+async function startLite(names = ['alice', 'bob'], options = { rateLimit: { disabled: true } }) {
   const dir = mkdtempSync(join(tmpdir(), 'podpost-agent-server-'))
-  const app = new Podpost(new Store(dir))
+  const app = new Podpost(new Store(dir), options)
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve))
   const url = 'http://127.0.0.1:' + app.server.address().port
 

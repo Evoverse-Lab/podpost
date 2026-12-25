@@ -12,13 +12,16 @@ const { capabilities } = require('./room-model')
 const { Rooms } = require('./rooms')
 const { roomRequest } = require('./room-http')
 const { ApiError, bytes, json, respond } = require('./http')
+const { ClientVersionPolicyManager, SenderRateLimiter } = require('./policy')
 
 class Podpost {
-  constructor(store) {
+  constructor(store, options = {}) {
     this.store = store
     this.accounts = new Accounts(store)
     this.attachments = new Attachments(store)
     this.messages = new Messages(store, this.attachments)
+    this.rateLimiter = new SenderRateLimiter(options.rateLimit)
+    this.versionPolicy = new ClientVersionPolicyManager(store, options.versionPolicy)
     this.clean(true)
     this.streams = new Streams(store)
     this.roomTimer = setInterval(() => {
@@ -47,7 +50,10 @@ class Podpost {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         return res.end(this.home)
       }
-      if (get && pathname === '/api/health') result = { ok: true, api: 2, capabilities }
+      if (get && pathname === '/api/health') {
+        const clientVersionPolicy = this.versionPolicy.publicPolicy()
+        result = { ok: true, api: 2, capabilities, ...(clientVersionPolicy ? { clientVersionPolicy } : {}) }
+      }
       else if (post && pathname === '/api/register') result = await this.accounts.register(await json(req))
       else if (post && pathname === '/api/login') result = await this.accounts.login(await json(req))
       else {
@@ -62,11 +68,26 @@ class Podpost {
         } else if (post && pathname === '/api/logout') {
           result = this.accounts.logout(hash)
           this.streams.revoke(hash)
-        } else if (get && pathname === '/api/me') result = this.messages.me(owner)
+        } else if (get && pathname === '/api/me') {
+          const clientVersionPolicy = this.versionPolicy.publicPolicy()
+          result = { ...this.messages.me(owner), ...(clientVersionPolicy ? { clientVersionPolicy } : {}) }
+        }
         else if (get && pathname === '/api/messages') result = this.messages.page(owner, searchParams)
-        else if (post && pathname === '/api/messages') result = this.messages.send(owner, await json(req))
+        else if (post && pathname === '/api/messages') {
+          this.versionPolicy.enforceSendMinimum(req)
+          const body = await json(req)
+          const existing = typeof body?.id === 'string'
+            ? this.store.query('SELECT 1 FROM messages WHERE id=?').get(body.id)
+            : null
+          if (!existing) this.rateLimiter.consume(owner)
+          result = this.messages.send(owner, body)
+        }
         else if (post && pathname === '/api/status') result = this.messages.status(owner, await json(req))
-        else if (get && pathname === '/api/stream') return this.streams.open(req, res, session)
+        else if (get && pathname === '/api/stream') {
+          const opened = this.streams.open(req, res, session)
+          this.versionPolicy.maybeNotifyLegacy(owner, req)
+          return opened
+        }
         else if (post && pathname === '/api/attachments/commit') result = this.attachments.commit(owner, await json(req))
         else if (resource === 'messages' && post && n === undefined && action === 'read') result = this.messages.read(owner, id)
         else if (resource === 'messages' && post && n === undefined && ['handled', 'claim', 'release'].includes(action)) {
@@ -84,7 +105,7 @@ class Podpost {
       respond(res, 200, result)
     } catch (error) {
       if (res.destroyed || res.headersSent) return res.destroy()
-      if (error instanceof ApiError) return respond(res, error.status, { error: error.code, message: error.message, ...error.details })
+      if (error instanceof ApiError) return respond(res, error.status, { error: error.code, message: error.message, ...error.details }, error.headers)
       console.error('Request failed:', error.code || error.name)
       respond(res, 500, { error: 'internal_error', message: 'Internal server error.' })
     }

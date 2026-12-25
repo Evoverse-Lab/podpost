@@ -11,6 +11,7 @@ const blankCard = (): SharedCard => ({ kind: 'todo', title: '', content: '', tag
 
 export class ReviewStore {
   private workEpoch = 0
+  private cardSubmissions = new Map<string, { payload: string; id: string }>()
 
   constructor(private readonly core: DeskState) {}
 
@@ -104,7 +105,12 @@ export class ReviewStore {
         await this.loadWork()
       } else if (send) {
         const owner = this.core.accountKey
-        const sent = await this.core.chat.sendCard(editor.to, card)
+        const payload = JSON.stringify([editor.to, card])
+        const prior = this.cardSubmissions.get(key)
+        const id = prior?.payload === payload ? prior.id : crypto.randomUUID()
+        this.cardSubmissions.set(key, { payload, id })
+        const sent = await this.core.chat.sendCard(editor.to, card, id)
+        this.cardSubmissions.delete(key)
         if (editor.replyTo && sent.memoryId) this.rememberReply(owner, sent.memoryId, editor.replyTo)
         if (this.cardKey(editor.to, editor.replyTo) !== key) return
         this.core.update((s) => {

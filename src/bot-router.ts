@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { HANDOFF_CARD_LIMIT } from './card-text'
+import { roomBotReplyId } from './idempotency'
 import type { BotHostBridge } from './host/types'
 import { handoffUpdate } from './card-status'
 import { BOT_TRIGGER_RENEW_MS, BOT_TRIGGER_TTL_MS, type BotMember, type BotTriggerQuery, type BotTriggerPage, type BotTriggerRecord,
@@ -168,7 +169,13 @@ export class BotRouter {
       }
       return
     }
-    const lease = { roomId, triggerId, deviceId, leaseToken: claim.leaseToken, replyId: claim.replyId ?? crypto.randomUUID() }
+    const lease = {
+      roomId,
+      triggerId,
+      deviceId,
+      leaseToken: claim.leaseToken,
+      replyId: claim.replyId ?? roomBotReplyId(roomId, triggerId)
+    }
     await this.storage.set(this.key(triggerId), lease)
     const { started } = await this.rooms.call<{started: boolean}>('bot_trigger_start', this.credentials(lease))
     if (!started) return

@@ -480,7 +480,7 @@ export class RoomsStore {
           if (this.core.s.editor?.room !== form) return
           attachments.consume(key, selection)
         }
-        await this.core.chat.sendCard(to, card)
+        await this.core.chat.sendCard(to, card, attempt.id)
       }
       else if (form.roomId) {
         await this.core.request('rooms.sendCard', { roomId: form.roomId, ...input }, 60000)

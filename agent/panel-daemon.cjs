@@ -460,7 +460,7 @@ function accountStorage(storage, scope) {
 }
 
   }],
-  "src/bot-router.ts": [{"./card-text":"src/card-text.ts","./card-status":"src/card-status.ts","./protocol":"src/protocol.ts","./rooms":"src/rooms.ts"}, function(require, module, exports, __metaUrl) {
+  "src/bot-router.ts": [{"./card-text":"src/card-text.ts","./idempotency":"src/idempotency.ts","./card-status":"src/card-status.ts","./protocol":"src/protocol.ts","./rooms":"src/rooms.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BotRouter = void 0;
@@ -468,6 +468,7 @@ exports.availableBots = availableBots;
 exports.reachable = reachable;
 exports.roomContext = roomContext;
 const card_text_1 = require("./card-text");
+const idempotency_1 = require("./idempotency");
 const card_status_1 = require("./card-status");
 const protocol_1 = require("./protocol");
 const rooms_1 = require("./rooms");
@@ -655,7 +656,13 @@ class BotRouter {
             }
             return;
         }
-        const lease = { roomId, triggerId, deviceId, leaseToken: claim.leaseToken, replyId: claim.replyId ?? crypto.randomUUID() };
+        const lease = {
+            roomId,
+            triggerId,
+            deviceId,
+            leaseToken: claim.leaseToken,
+            replyId: claim.replyId ?? (0, idempotency_1.roomBotReplyId)(roomId, triggerId)
+        };
         await this.storage.set(this.key(triggerId), lease);
         const { started } = await this.rooms.call('bot_trigger_start', this.credentials(lease));
         if (!started)
@@ -784,15 +791,161 @@ class BotRouter {
 exports.BotRouter = BotRouter;
 
   }],
-  "src/card-status.ts": [{}, function(require, module, exports, __metaUrl) {
+  "src/bounded-storage.ts": [{}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CardStatusService = void 0;
+exports.StorageBudgetError = exports.CACHE_KEY_BUDGET = exports.CRITICAL_KEY_BUDGET = exports.ORCA_KEY_LIMIT_BYTES = void 0;
+exports.utf8JsonBytes = utf8JsonBytes;
+exports.truncateUtf8 = truncateUtf8;
+exports.compactCardForCache = compactCardForCache;
+exports.putCriticalJson = putCriticalJson;
+exports.putBestEffortCache = putBestEffortCache;
+/** Host hard limit per storage key in Orca (256 KiB). */
+exports.ORCA_KEY_LIMIT_BYTES = 256 * 1024;
+/** Safe upper bound for Tier 1 critical keys, leaving headroom below 256 KiB. */
+exports.CRITICAL_KEY_BUDGET = 192 * 1024;
+/** Target hard budget for Tier 2 disposable hot caches. */
+exports.CACHE_KEY_BUDGET = 160 * 1024;
+class StorageBudgetError extends Error {
+    key;
+    bytes;
+    maxBytes;
+    code = 'storage_budget_exceeded';
+    constructor(key, bytes, maxBytes) {
+        super(`Storage key "${key}" exceeds budget (${bytes} B > ${maxBytes} B)`);
+        this.key = key;
+        this.bytes = bytes;
+        this.maxBytes = maxBytes;
+        this.name = 'StorageBudgetError';
+    }
+}
+exports.StorageBudgetError = StorageBudgetError;
+/** Exact UTF-8 serialized JSON byte length. */
+function utf8JsonBytes(value) {
+    return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+/** Truncates a UTF-8 string cleanly on code-point boundaries to fit `maxBytes`. */
+function truncateUtf8(text, maxBytes, suffix = '…') {
+    if (maxBytes <= 0)
+        return '';
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes)
+        return text;
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const limit = Math.max(0, maxBytes - suffixBytes);
+    let bytes = 0;
+    let out = '';
+    for (const ch of text) {
+        const size = Buffer.byteLength(ch, 'utf8');
+        if (bytes + size > limit)
+            break;
+        out += ch;
+        bytes += size;
+    }
+    return out + (suffixBytes <= maxBytes ? suffix : '');
+}
+/** Compacts an oversized card for Tier 2 hot-cache persistence only (never alters server copy). */
+function compactCardForCache(card, maxContentBytes = 4096) {
+    const notice = '\n\n[本地缓存已截断，重新同步可查看完整内容]';
+    const content = Buffer.byteLength(card.content, 'utf8') > maxContentBytes
+        ? truncateUtf8(card.content, maxContentBytes, notice)
+        : card.content;
+    const title = truncateUtf8(card.title, 512);
+    const tags = card.tags.slice(0, 32).map(tag => truncateUtf8(tag, 128));
+    return { ...card, title, content, tags };
+}
+/** Tier 1 write: enforces exact UTF-8 byte budget, runs domain `prune` if needed,
+ *  and throws `StorageBudgetError` BEFORE touching storage or caller state if still over budget. */
+async function putCriticalJson(storage, key, value, options = {}) {
+    const maxBytes = options.maxBytes ?? exports.CRITICAL_KEY_BUDGET;
+    let candidate = value;
+    let bytes = utf8JsonBytes(candidate);
+    let guard = 0;
+    while (bytes > maxBytes && options.prune && guard++ < 512) {
+        const next = options.prune(candidate);
+        if (next === null || next === undefined)
+            break;
+        const nextBytes = utf8JsonBytes(next);
+        if (nextBytes >= bytes)
+            break;
+        candidate = next;
+        bytes = nextBytes;
+    }
+    if (bytes > maxBytes) {
+        throw new StorageBudgetError(key, bytes, maxBytes);
+    }
+    await storage.set(key, candidate);
+    return candidate;
+}
+/** Tier 2 write: evicts oldest synced entries until `<= maxBytes` (default 160 KiB).
+ *  Any underlying storage error is logged and downgraded to memory-only — NEVER throws. */
+async function putBestEffortCache(storage, key, value, options = {}) {
+    const maxBytes = options.maxBytes ?? exports.CACHE_KEY_BUDGET;
+    let candidate = value;
+    let bytes = utf8JsonBytes(candidate);
+    let guard = 0;
+    while (bytes > maxBytes && options.evict && guard++ < 1024) {
+        const next = options.evict(candidate);
+        if (next === null || next === undefined)
+            break;
+        const nextBytes = utf8JsonBytes(next);
+        if (nextBytes >= bytes)
+            break;
+        candidate = next;
+        bytes = nextBytes;
+    }
+    if (bytes > maxBytes) {
+        options.log?.(`warn cache "${key}" exceeded ${maxBytes} B after eviction (${bytes} B); skipping disk write`);
+        return { persisted: false, value: candidate, bytes };
+    }
+    try {
+        await storage.set(key, candidate);
+        return { persisted: true, value: candidate, bytes };
+    }
+    catch (error) {
+        options.log?.(`warn best-effort cache write "${key}" failed (${bytes} B): ${String(error)}`);
+        return { persisted: false, value: candidate, bytes, error };
+    }
+}
+
+  }],
+  "src/card-status.ts": [{"./bounded-storage":"src/bounded-storage.ts"}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CardStatusService = exports.CARD_STATUS_BUDGET = exports.CARD_STATUS_KEY = void 0;
+exports.pruneCardStatuses = pruneCardStatuses;
 exports.handoffUpdate = handoffUpdate;
 exports.parseStatus = parseStatus;
+const bounded_storage_1 = require("./bounded-storage");
 const STATES = new Set(['received', 'working', 'stalled', 'done', 'returned', 'unfinished', 'failed', 'context', 'handled']);
 const FINAL = new Set(['done', 'returned', 'unfinished', 'failed']);
-const STORE = 'card-status-outbox';
+exports.CARD_STATUS_KEY = 'card-status:v2';
+exports.CARD_STATUS_BUDGET = 32 * 1024;
+const SENT_STATUS_LRU = 200;
+function pruneCardStatuses(entries, sentLimit = SENT_STATUS_LRU) {
+    const pending = [];
+    const sent = [];
+    for (const pair of Object.entries(entries)) {
+        if (pair[1]?.pending)
+            pending.push(pair);
+        else if (pair[1]?.event)
+            sent.push(pair);
+    }
+    sent.sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0));
+    return Object.fromEntries([...pending, ...sent.slice(0, sentLimit)]);
+}
+function shrinkCardStatuses(entries) {
+    const sent = Object.entries(entries).filter(([, value]) => !value.pending);
+    if (sent.length > 0) {
+        sent.sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0));
+        const keep = sent.slice(0, Math.floor(sent.length / 2));
+        const pending = Object.entries(entries).filter(([, value]) => value.pending);
+        return Object.fromEntries([...pending, ...keep]);
+    }
+    const pending = Object.entries(entries).sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0));
+    if (pending.length <= 1)
+        return null;
+    return Object.fromEntries(pending.slice(0, Math.floor(pending.length / 2)));
+}
 function label(value) {
     if (typeof value !== 'string')
         return;
@@ -853,7 +1006,10 @@ class CardStatusService {
         this.deps = deps;
     }
     async init() {
-        this.entries = await this.deps.storage.get(STORE) ?? {};
+        const raw = await this.deps.storage.get(exports.CARD_STATUS_KEY);
+        this.entries = raw && typeof raw === 'object' && !Array.isArray(raw)
+            ? pruneCardStatuses(raw)
+            : {};
     }
     async details(owner) {
         if (!this.privacy.has(owner)) {
@@ -867,17 +1023,29 @@ class CardStatusService {
         await this.deps.storage.set(`card-status-details:${owner}`, enabled);
         this.privacy.set(owner, enabled);
         if (!enabled) {
-            for (const entry of Object.values(this.entries)) {
-                if (entry.event.by === owner && entry.pending)
-                    entry.event = coarse(entry.event);
-            }
-            await this.save();
+            await this.commit(entries => {
+                for (const [key, entry] of Object.entries(entries)) {
+                    if (entry.event.by === owner && entry.pending) {
+                        entries[key] = { ...entry, event: coarse(entry.event) };
+                    }
+                }
+            });
         }
     }
-    save() {
-        const next = this.writes.catch(() => { }).then(() => this.deps.storage.set(STORE, this.entries));
-        this.writes = next;
-        return next;
+    /** Serialized copy-on-write commit: memory updates only after Tier 1 budget-checked persist succeeds. */
+    commit(mutate) {
+        const task = this.writes.catch(() => { }).then(async () => {
+            const next = { ...this.entries };
+            mutate(next);
+            const pruned = pruneCardStatuses(next);
+            const saved = await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, exports.CARD_STATUS_KEY, pruned, {
+                maxBytes: exports.CARD_STATUS_BUDGET,
+                prune: shrinkCardStatuses
+            });
+            this.entries = saved;
+        });
+        this.writes = task.catch(() => { });
+        return task;
     }
     async publish(owner, id, thread, update) {
         if (!id || owner === thread)
@@ -892,9 +1060,10 @@ class CardStatusService {
         const at = Math.max(Date.now(), (previous?.at ?? 0) + 1);
         const full = { cardId: id, by: owner, at, state: update.state, ...publicTarget(update) };
         const event = details ? full : coarse(full);
-        this.entries[key] = { to: thread, event, pending: true };
-        await this.save();
-        if (this.deps.me() !== owner || this.entries[key].event !== event)
+        await this.commit(entries => {
+            entries[key] = { to: thread, event, pending: true };
+        });
+        if (this.deps.me() !== owner || this.entries[key]?.event.at !== event.at)
             return;
         void this.flush(key);
     }
@@ -909,8 +1078,10 @@ class CardStatusService {
             await this.publish(owner, id, to, { ...publicTarget(previous), state: previous.state === 'unfinished' ? 'unfinished' : 'returned' });
     }
     resume() {
-        for (const key of Object.keys(this.entries))
-            void this.flush(key);
+        for (const key of Object.keys(this.entries)) {
+            if (this.entries[key]?.pending)
+                void this.flush(key);
+        }
     }
     async flush(key) {
         if (this.sending.has(key))
@@ -927,9 +1098,10 @@ class CardStatusService {
                 if (event.by !== this.deps.me() || this.entries[key].event !== event)
                     continue;
                 await client.postStatus(event);
-                if (this.entries[key].event === event)
-                    this.entries[key].pending = false;
-                await this.save();
+                await this.commit(entries => {
+                    if (entries[key]?.event.at === event.at)
+                        entries[key] = { ...entries[key], pending: false };
+                });
             }
         }
         catch (error) {
@@ -1028,13 +1200,15 @@ function truncateTerminalText(text, limit = exports.TERMINAL_TEXT_LIMIT) {
 }
 
   }],
-  "src/chat.ts": [{"./attachments":"src/attachments.ts","./attachment-types":"src/attachment-types.ts","./card-status":"src/card-status.ts","./work-store":"src/work-store.ts","./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
+  "src/chat.ts": [{"./attachments":"src/attachments.ts","./attachment-types":"src/attachment-types.ts","./card-status":"src/card-status.ts","./lite-client":"src/lite-client.ts","./outbox":"src/outbox.ts","./work-store":"src/work-store.ts","./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ChatService = void 0;
 const attachments_1 = require("./attachments");
 const attachment_types_1 = require("./attachment-types");
 const card_status_1 = require("./card-status");
+const lite_client_1 = require("./lite-client");
+const outbox_1 = require("./outbox");
 const work_store_1 = require("./work-store");
 const util_1 = require("./util");
 /** orca.storage key of the newest incoming message a notification already covered. */
@@ -1046,21 +1220,35 @@ class ChatService {
     watermark = 0;
     /** True when no watermark was ever stored: the first run only sets a baseline, no catch-up. */
     freshInstall = true;
-    /** Ids whose retain is running right now: a retry must not double-post. */
-    persisting = new Set();
     recallingLite;
     statuses;
+    outbox;
     constructor(deps, attachments = new attachments_1.Attachments()) {
         this.deps = deps;
         this.attachments = attachments;
         this.statuses = new card_status_1.CardStatusService(deps);
+        this.outbox = new outbox_1.OutboxService({
+            storage: deps.storage,
+            me: deps.me,
+            deliver: (entry, onProgress) => this.deliverOutboxEntry(entry, onProgress),
+            classifyError: (entry, error) => this.classifyDeliveryError(entry, error),
+            onSent: (entry, result) => this.onOutboxSent(entry, result),
+            onChanged: () => deps.postChat(),
+            log: deps.log,
+            ...(deps.outboxBaseBackoffMs !== undefined ? { baseBackoffMs: deps.outboxBaseBackoffMs } : {}),
+            ...(deps.outboxMaxAttempts !== undefined ? { maxAttempts: deps.outboxMaxAttempts } : {})
+        });
     }
-    /** Loads the notification watermark before the first catch-up. */
+    /** Loads the notification watermark, card status outbox, and durable message outbox. */
     async init() {
-        await this.statuses.init();
+        await Promise.all([this.statuses.init(), this.outbox.load()]);
         const mark = await this.deps.storage.get(NOTIFY_KEY);
         this.watermark = typeof mark === 'number' && Number.isFinite(mark) ? mark : 0;
         this.freshInstall = mark === null;
+    }
+    dispose() {
+        this.outbox.dispose();
+        this.statuses.dispose();
     }
     /** One summary desktop notification for messages that landed while this plugin was not
      *  running, then the watermark moves past them so a restart never repeats the summary. */
@@ -1100,16 +1288,21 @@ class ChatService {
         this.watermark = at;
         void this.deps.storage.set(NOTIFY_KEY, at).catch((error) => this.deps.log(`watermark: ${String(error)}`));
     }
-    /** Every stored message of my threads, plus the unread count. */
+    /** Every stored message of my threads (active Outbox merged with hot history cache), plus unread count. */
     list() {
         const me = this.deps.me();
-        const messages = me ? this.deps.inbox.messages.filter(item => item.from === me || item.to === me).map((item) => {
-            if (!item.handleOnDelivery && !item.deliveryLine)
-                return this.deps.inbox.forOwner(me, item);
-            const { handleOnDelivery, deliveryLine, ...visible } = item;
-            return this.deps.inbox.forOwner(me, visible);
-        }) : [];
-        return { messages, unread: messages.filter(item => item.to === me && !item.read && !item.handled && item.type !== 'system').length };
+        if (!me)
+            return { messages: [], unread: 0 };
+        const pending = this.outbox.listMessages(me);
+        const pendingIds = new Set(pending.map(item => item.id));
+        const history = this.deps.inbox.messages
+            .filter(item => (item.from === me || item.to === me) && !pendingIds.has(item.id))
+            .map(item => this.deps.inbox.forOwner(me, item));
+        const messages = [...pending, ...history].sort((a, b) => b.at - a.at);
+        return {
+            messages,
+            unread: messages.filter(item => item.to === me && !item.read && !item.handled && item.type !== 'system').length
+        };
     }
     page(after) {
         const { messages } = this.list();
@@ -1133,9 +1326,12 @@ class ChatService {
     }
     liteMessage(item, me) {
         const { claim, ...message } = item;
-        return { ...message, ...(claim && { claim }),
+        return {
+            ...message,
+            ...(claim && { claim }),
             threadId: item.from === me ? item.to : item.from,
-            ...(item.from === me && { peerRead: item.read, read: true, sendState: 'sent' }) };
+            ...(item.from === me && { peerRead: item.read, read: true, sendState: 'sent' })
+        };
     }
     async receive(event, data) {
         const me = this.deps.me();
@@ -1225,7 +1421,7 @@ class ChatService {
         if (source?.card && peer !== owner && source.from === peer && source.to === owner)
             return this.deps.inbox.forOwner(owner, source);
     }
-    /** Queues locally before posting to Podpost so failed writes can be retried. */
+    /** Queues into Tier 1 durable OutboxService (WAL) before posting to Podpost so retries stay idempotent. */
     async sendMessage(input, autoReply) {
         await this.deps.ready();
         const to = (0, util_1.asTrimmedString)(input.to);
@@ -1245,39 +1441,50 @@ class ChatService {
         if (autoReply && autoReply.owner !== me)
             throw new Error('账号已切换');
         this.requireClient();
-        const id = 'id' in input && input.id ? input.id : crypto.randomUUID();
-        if (this.deps.inbox.messages.some(m => m.id === id && m.from === me && m.to === to)) {
+        const id = input.id ? input.id : crypto.randomUUID();
+        if (this.outbox.has(id) ||
+            this.outbox.wasSent(id) ||
+            this.deps.inbox.messages.some(m => m.id === id && m.from === me && m.to === to)) {
             return { ok: true, notified: false, memoryId: id };
         }
         const at = Date.now();
-        const message = {
-            id,
-            threadId: to,
-            from: me,
-            to,
-            ...(card ? { type: 'card', card } : { type: 'text', text }),
-            at,
-            read: true,
-            sendState: 'sending',
-            ...(autoReply && { deliveryLine: autoReply.deliveryLine }),
-            ...(files && { text: text || '[附件]', attachments: files.map(f => f.id) })
-        };
-        // Appending the reply can evict its source. Record only a verified incoming card.
+        let handleOnDelivery;
         if (autoReply?.sourceId && to !== me) {
             const source = this.incomingCard(me, to, autoReply.sourceId);
             if (source ? !source.handled : autoReply.incomingCard && !this.deps.inbox.find(autoReply.sourceId)) {
-                message.handleOnDelivery = autoReply.sourceId;
+                handleOnDelivery = autoReply.sourceId;
             }
         }
-        if (files)
-            await this.attachments.prepare(message, files);
-        await this.deps.inbox.add(message);
-        this.deps.postChat();
-        // The write continues in the background; a restart resumes `sending` messages.
-        void this.persist(id);
+        const attachmentIds = files?.map(f => f.id);
+        if (files) {
+            const stagedMsg = {
+                id,
+                threadId: to,
+                from: me,
+                to,
+                type: 'text',
+                text: text || '[附件]',
+                attachments: attachmentIds,
+                at,
+                read: true,
+                sendState: 'sending'
+            };
+            await this.attachments.prepare(stagedMsg, files);
+        }
+        await this.outbox.enqueue({
+            id,
+            owner: me,
+            to,
+            type: card ? 'card' : 'text',
+            ...(card ? { card } : { text: files ? text || '[附件]' : text }),
+            ...(attachmentIds?.length ? { attachments: attachmentIds } : {}),
+            at,
+            ...(handleOnDelivery ? { handleOnDelivery } : {}),
+            ...(autoReply ? { deliveryLine: autoReply.deliveryLine } : {})
+        });
         return { ok: true, notified: false, memoryId: id };
     }
-    /** Re-queues writes interrupted by a restart; the inbox itself is the persistent queue. */
+    /** Re-queues writes interrupted by a restart and kicks the bounded Outbox scheduler. */
     async resume() {
         const me = this.deps.me();
         if (!me)
@@ -1287,16 +1494,23 @@ class ChatService {
                 if (this.deps.me() !== me)
                     return;
                 const saved = this.deps.inbox.find(message.id);
-                if (saved?.sendState === 'sent')
+                if (saved?.sendState === 'sent' || this.outbox.wasSent(message.id)) {
                     await this.attachments.clear(message);
-                else if (!saved)
-                    await this.deps.inbox.add(message);
+                }
+                else if (!this.outbox.has(message.id)) {
+                    await this.outbox.enqueue({
+                        id: message.id,
+                        owner: message.from,
+                        to: message.to,
+                        type: message.card ? 'card' : 'text',
+                        ...(message.card ? { card: message.card } : { text: message.text }),
+                        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+                        at: message.at
+                    }).catch(error => this.deps.log(`attachment outbox restore ${message.id} failed: ${String(error)}`));
+                }
             }
         }
-        for (const message of this.deps.inbox.messages) {
-            if (message.from === me && message.sendState === 'sending')
-                void this.persist(message.id);
-        }
+        this.outbox.kick();
     }
     async stage(input) {
         await this.deps.ready();
@@ -1315,94 +1529,121 @@ class ChatService {
             throw new Error('账号已切换');
         return answer;
     }
-    /** Retries one failed write with the same document_id: the server keeps it idempotent. */
+    /** Retries one failed write with the same id: the server keeps it idempotent. */
     async retry(id) {
         await this.deps.ready();
         const me = this.requireUsername();
-        const message = this.deps.inbox.find((0, util_1.asTrimmedString)(id));
-        if (!message || message.from !== me || message.type === 'system')
+        const target = (0, util_1.asTrimmedString)(id);
+        const entry = this.outbox.find(target);
+        if (!entry || entry.owner !== me)
             throw (0, util_1.codedError)('invalid_params', '这条消息不能重试');
-        if (message.sendState !== 'failed')
+        if (entry.state !== 'failed')
             throw (0, util_1.codedError)('invalid_params', '这条消息不需要重试');
-        if (await this.deps.inbox.sendState(message.id, 'sending'))
-            this.deps.postChat();
-        void this.persist(message.id);
+        await this.outbox.retry(me, target);
+        return { ok: true };
+    }
+    /** Explicitly discards one failed outgoing message from the durable outbox. */
+    async discard(id) {
+        await this.deps.ready();
+        const me = this.requireUsername();
+        const target = (0, util_1.asTrimmedString)(id);
+        const entry = this.outbox.find(target);
+        if (!entry || entry.owner !== me)
+            throw (0, util_1.codedError)('invalid_params', '找不到这条待发消息');
+        await this.outbox.discard(me, target);
+        if (entry.attachments?.length) {
+            await this.attachments.clear({ from: entry.owner, to: entry.to, id: entry.id, attachments: entry.attachments }).catch(() => { });
+        }
         return { ok: true };
     }
     /** Outgoing messages whose write still failed; the settings page surfaces the count. */
     get failed() {
-        return this.deps.inbox.messages.filter((message) => message.sendState === 'failed').length;
+        return this.outbox.failedCount(this.deps.me());
     }
-    async persist(id) {
-        if (this.persisting.has(id))
-            return;
-        const message = this.deps.inbox.find(id);
-        if (!message || message.type === 'system')
-            return;
-        this.persisting.add(id);
-        try {
-            const client = this.deps.client();
-            if (!client || this.deps.me() !== message.from)
-                return;
-            await this.persistMessage(client, message);
-        }
-        catch (error) {
-            if (this.deps.me() !== message.from)
-                return;
-            const reason = message.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试';
-            this.deps.log('Podpost send failed: ' + (error.code ?? 'unavailable'));
-            const failed = await this.deps.inbox.sendState(id, 'failed', reason).catch(() => {
-                this.deps.log(`chat failure checkpoint ${id} failed`);
-                return true;
-            });
-            if (failed)
-                this.deps.postChat();
-        }
-        finally {
-            this.persisting.delete(id);
-        }
-    }
-    async persistMessage(client, message) {
-        const current = () => this.deps.me() === message.from && this.deps.client() === client;
-        const localFiles = message.attachments;
-        const ids = localFiles?.length ? await this.attachments.upload(message, client, current, percent => {
-            if (current() && message.uploadPercent !== percent) {
-                message.uploadPercent = percent;
-                this.deps.postChat();
+    classifyDeliveryError(entry, error) {
+        if (error instanceof lite_client_1.ServerError) {
+            if (error.status === 426 || error.code === 'upgrade_required') {
+                this.deps.onUpgradeRequired?.(error.message);
+                return { retryable: false, message: error.message };
             }
-        }) : [];
-        if (!current())
-            return;
-        await client.sendMessage({ id: message.id, to: message.to,
-            ...(message.card ? { card: message.card } : { text: message.text }),
-            ...(ids.length && { files: ids.map(id => ({ id })) }) });
-        if (!current())
-            return;
-        const sourceId = message.handleOnDelivery;
-        if (sourceId && this.incomingCard(message.from, message.to, sourceId)) {
-            await client.setHandled(sourceId, true).catch(() => this.deps.log('Lite 回信已送达，服务端处理标记暂未同步'));
+            if (error.status === 429 || error.code === 'rate_limited') {
+                return { retryable: true, message: error.message, retryAfterMs: error.retryAfterMs };
+            }
+            if (error.status !== undefined && error.status >= 400 && error.status < 500) {
+                return { retryable: false, message: error.message };
+            }
+            if (error.code === 'network' || (error.status !== undefined && error.status >= 500)) {
+                return {
+                    retryable: true,
+                    message: entry.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试'
+                };
+            }
         }
-        if (!current())
-            return;
-        await this.confirmAutoReply(message);
-        if (ids.length)
-            message.attachments = ids;
-        if (await this.deps.inbox.sendState(message.id, 'sent'))
-            this.deps.postChat();
-        if (localFiles)
-            await this.attachments.clear({ ...message, attachments: localFiles }).catch(() => this.deps.log('attachment cleanup deferred'));
+        return {
+            retryable: true,
+            message: entry.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试'
+        };
     }
-    async confirmAutoReply(reply) {
-        if (!await this.deps.inbox.confirmAutoReply(reply) || this.deps.me() !== reply.from)
-            return;
-        this.deps.postChat();
-        await this.deps.statusBar();
+    async deliverOutboxEntry(entry, onProgress) {
+        const client = this.deps.client();
+        if (!client || this.deps.me() !== entry.owner) {
+            throw new lite_client_1.ServerError('当前未连接到 Podpost 服务器', undefined, 'network');
+        }
+        const current = () => this.deps.me() === entry.owner && this.deps.client() === client;
+        const localFiles = entry.attachments;
+        const ids = localFiles?.length
+            ? await this.attachments.upload({ from: entry.owner, to: entry.to, id: entry.id, attachments: localFiles }, client, current, onProgress)
+            : [];
+        if (!current())
+            throw new lite_client_1.ServerError('账号已切换', 409, 'conflict');
+        await client.sendMessage({
+            id: entry.id,
+            to: entry.to,
+            ...(entry.card ? { card: entry.card } : { text: entry.text }),
+            ...(ids.length ? { files: ids.map(id => ({ id })) } : {})
+        });
+        return { attachments: ids.length ? ids : undefined };
+    }
+    async onOutboxSent(entry, result) {
+        const client = this.deps.client();
+        if (entry.handleOnDelivery && client && this.deps.me() === entry.owner && this.incomingCard(entry.owner, entry.to, entry.handleOnDelivery)) {
+            await client.setHandled(entry.handleOnDelivery, true).catch(() => this.deps.log('Lite 回信已送达，服务端处理标记暂未同步'));
+        }
+        const sentMessage = {
+            id: entry.id,
+            threadId: entry.threadId,
+            from: entry.owner,
+            to: entry.to,
+            type: entry.type,
+            ...(entry.type === 'card' ? { card: entry.card } : { text: entry.text }),
+            ...(result?.attachments?.length ? { attachments: result.attachments } : {}),
+            at: entry.at,
+            read: true,
+            sendState: 'sent'
+        };
+        await this.deps.inbox.merge([sentMessage], entry.owner);
+        if (await this.deps.inbox.confirmAutoReply({
+            id: entry.id,
+            from: entry.owner,
+            to: entry.to,
+            threadId: entry.threadId,
+            handleOnDelivery: entry.handleOnDelivery,
+            deliveryLine: entry.deliveryLine
+        }) && this.deps.me() === entry.owner) {
+            await this.deps.statusBar();
+        }
+        if (entry.attachments?.length) {
+            await this.attachments.clear({ from: entry.owner, to: entry.to, id: entry.id, attachments: entry.attachments })
+                .catch(() => this.deps.log('attachment cleanup deferred'));
+        }
     }
     async markHandled(owner, id, handled, allowEvicted = false) {
         const lite = this.deps.client();
         const message = this.deps.inbox.find(id);
         if (lite && message?.to === owner && message.from !== owner && message.card)
             await lite.setHandled(id, handled);
+        if (!handled)
+            await this.outbox.clearHandleOnDelivery(owner, id);
         if (owner !== this.deps.me() || !await this.deps.inbox.markHandled(owner, id, handled, allowEvicted))
             return false;
         this.deps.postChat();
@@ -1471,12 +1712,37 @@ class ChatService {
 exports.ChatService = ChatService;
 
   }],
-  "src/drafts.ts": [{}, function(require, module, exports, __metaUrl) {
+  "src/client-version.ts": [{"./version-policy":"src/version-policy.ts"}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CLIENT_VERSION = void 0;
+// Resolves the installed Podpost client version from package manifests in Node runtimes.
+const node_fs_1 = require("node:fs");
+const version_policy_1 = require("./version-policy");
+function readManifestVersion(relativePath) {
+    try {
+        const raw = (0, node_fs_1.readFileSync)(new URL(relativePath, __metaUrl), 'utf8');
+        const parsed = JSON.parse(raw);
+        return typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null;
+    }
+    catch {
+        return null;
+    }
+}
+exports.CLIENT_VERSION = readManifestVersion('../orca-plugin.json') ??
+    readManifestVersion('../agent/package.json') ??
+    version_policy_1.CLIENT_VERSION_FALLBACK;
+
+  }],
+  "src/drafts.ts": [{"./idempotency":"src/idempotency.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DraftService = void 0;
+const idempotency_1 = require("./idempotency");
 class DraftService {
     deps;
+    /** Per-draft single-flight guard so double-clicks cannot race approval. */
+    approving = new Set();
     constructor(deps) {
         this.deps = deps;
     }
@@ -1491,21 +1757,35 @@ class DraftService {
         }
         return { ok: true };
     }
-    /** Approves one review draft: sends its card to the colleague, then clears it. A failed
-     *  send keeps the draft so it can be retried; the version check refuses a stale edit. */
+    /** Approves one review draft: sends its card to the colleague with deterministic id, then clears it.
+     *  A failed send keeps the draft so it can be retried idempotently; the version check refuses a stale edit. */
     async approve(input) {
         await this.deps.ready();
         const owner = this.deps.me();
-        let memoryId = null;
-        const draft = await this.deps.work.remove(owner, input.id, input.version, async (current) => {
-            const sent = await this.deps.chat.sendMessage({ to: current.to, card: current.card });
-            memoryId = sent.memoryId;
-        });
-        const source = draft.card.tags.find(tag => tag.startsWith('re:'))?.slice(3);
-        if (source)
-            await this.deps.chat.statuses.returned(owner, draft.to, source);
-        await this.deps.chat.systemLine(draft.to, `已批准并发送：${draft.card.title}`);
-        return { ok: true, memoryId };
+        const lockKey = `${owner}:${input.id}`;
+        if (this.approving.has(lockKey)) {
+            return { ok: true, memoryId: (0, idempotency_1.draftDeliveryId)(input.id) };
+        }
+        this.approving.add(lockKey);
+        try {
+            let memoryId = null;
+            const draft = await this.deps.work.remove(owner, input.id, input.version, async (current) => {
+                const sent = await this.deps.chat.sendMessage({
+                    id: (0, idempotency_1.draftDeliveryId)(current.id),
+                    to: current.to,
+                    card: current.card
+                });
+                memoryId = sent.memoryId;
+            });
+            const source = draft.card.tags.find(tag => tag.startsWith('re:'))?.slice(3);
+            if (source)
+                await this.deps.chat.statuses.returned(owner, draft.to, source);
+            await this.deps.chat.systemLine(draft.to, `已批准并发送：${draft.card.title}`);
+            return { ok: true, memoryId };
+        }
+        finally {
+            this.approving.delete(lockKey);
+        }
     }
     /** Takes a draft back for revision: clears it from 待审批 without sending anything. */
     async reject(input) {
@@ -1597,11 +1877,14 @@ function summarizeFailure(text, limit = 240) {
 }
 
   }],
-  "src/hidden-conversations.ts": [{"./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
+  "src/hidden-conversations.ts": [{"./bounded-storage":"src/bounded-storage.ts","./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.LiteHiddenPreferenceSync = exports.HiddenConversations = void 0;
+const bounded_storage_1 = require("./bounded-storage");
 const util_1 = require("./util");
+const HIDDEN_BUDGET = 32 * 1024;
+const HIDDEN_LIMIT = 500;
 // At equal times a hide survives a message, while an explicit unhide wins over a hide.
 const precedence = { message: 0, hide: 1, unhide: 2 };
 function validKey(key) {
@@ -1623,6 +1906,27 @@ function entriesOf(raw, legacy = false) {
             entries[key] = { action: value.action, at: value.at, hidden };
     }
     return entries;
+}
+function pruneHiddenEntries(entries, limit = HIDDEN_LIMIT) {
+    const list = Object.entries(entries);
+    if (list.length <= limit)
+        return entries;
+    // Prefer keeping active hides, then newest tombstones.
+    const active = list.filter(([, entry]) => entry.hidden).sort((a, b) => b[1].at - a[1].at);
+    const tombstones = list.filter(([, entry]) => !entry.hidden).sort((a, b) => b[1].at - a[1].at);
+    return Object.fromEntries([...active, ...tombstones].slice(0, limit));
+}
+function shrinkHiddenEntries(entries) {
+    const tombstones = Object.entries(entries).filter(([, entry]) => !entry.hidden);
+    if (tombstones.length > 0) {
+        tombstones.sort((a, b) => b[1].at - a[1].at);
+        const active = Object.entries(entries).filter(([, entry]) => entry.hidden);
+        return Object.fromEntries([...active, ...tombstones.slice(0, Math.floor(tombstones.length / 2))]);
+    }
+    const all = Object.entries(entries).sort((a, b) => b[1].at - a[1].at);
+    if (all.length <= 1)
+        return null;
+    return Object.fromEntries(all.slice(0, Math.floor(all.length / 2)));
 }
 function newer(entry, before) {
     return !before || entry.at > before.at || (entry.at === before.at && precedence[entry.action] > precedence[before.action]);
@@ -1654,9 +1958,15 @@ class HiddenConversations {
     }
     async load(account) {
         if (!account.entries) {
-            account.entries = entriesOf(await this.storage.get(account.storageKey), true);
+            account.entries = pruneHiddenEntries(entriesOf(await this.storage.get(account.storageKey), true));
         }
         return account.entries;
+    }
+    save(key, entries) {
+        return (0, bounded_storage_1.putCriticalJson)(this.storage, key, pruneHiddenEntries(entries), {
+            maxBytes: HIDDEN_BUDGET,
+            prune: shrinkHiddenEntries
+        });
     }
     select(owner) {
         if (owner && this.account?.owner === owner)
@@ -1690,8 +2000,7 @@ class HiddenConversations {
         if (account !== this.account)
             return;
         const next = { ...entries, [key]: { action, at, hidden: action === 'hide' } };
-        await this.storage.set(account.storageKey, next);
-        account.entries = next;
+        account.entries = await this.save(account.storageKey, next);
         if (account !== this.account)
             return;
         try {
@@ -1732,8 +2041,7 @@ class HiddenConversations {
             }
             if (!changed.length || account !== this.account)
                 return;
-            await this.storage.set(account.storageKey, next);
-            account.entries = next;
+            account.entries = await this.save(account.storageKey, next);
             if (account !== this.account)
                 return;
             this.deps.changed(this.snapshot());
@@ -7923,50 +8231,178 @@ function groupWorkspacesByProject(workspaces) {
 }
 
   }],
-  "src/inbox.ts": [{}, function(require, module, exports, __metaUrl) {
+  "src/idempotency.ts": [{}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.InboxStore = void 0;
-/** orca.storage key of the stored chat. */
-const CHAT_KEY = 'chat';
-const CHAT_LIMIT = 500;
+exports.isUuid = exports.roomBotReplyId = exports.draftDeliveryId = exports.taskResultId = exports.handoffDeliveryId = exports.PODPOST_UUID_NAMESPACE = void 0;
+exports.uuidv5 = uuidv5;
+exports.deterministicUuid = deterministicUuid;
+// Deterministic RFC 4122 UUIDv5 helpers for end-to-end idempotent message delivery.
+// Zero third-party dependencies: uses Node's built-in crypto SHA-1.
+const node_crypto_1 = require("node:crypto");
+/** Fixed Podpost UUIDv5 namespace (valid RFC 4122 v4 UUID). */
+exports.PODPOST_UUID_NAMESPACE = '8b5f5c2e-9a4d-4f6a-8c3e-2e7b1d9a4c60';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function uuidToBytes(uuid) {
+    if (!UUID_RE.test(uuid))
+        throw new Error(`Invalid UUID namespace: ${uuid}`);
+    return Buffer.from(uuid.replace(/-/g, ''), 'hex');
+}
+function bytesToUuid(bytes) {
+    const hex = Buffer.from(bytes.subarray(0, 16)).toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+/** Generates a standards-compliant lowercase RFC 4122 UUIDv5. */
+function uuidv5(name, namespace = exports.PODPOST_UUID_NAMESPACE) {
+    const hash = (0, node_crypto_1.createHash)('sha1')
+        .update(uuidToBytes(namespace))
+        .update(Buffer.from(name, 'utf8'))
+        .digest();
+    // Set version 5 (0101) in high nibble of byte 6.
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    // Set RFC 4122 variant (10xx) in top two bits of byte 8.
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    return bytesToUuid(hash);
+}
+/** Deterministic lowercase UUID accepted by both DM and Room server validators. */
+function deterministicUuid(scope, key) {
+    return uuidv5(`${scope}:${key}`);
+}
+const handoffDeliveryId = (handoffId) => deterministicUuid('podpost:handoff', handoffId);
+exports.handoffDeliveryId = handoffDeliveryId;
+const taskResultId = (taskId) => deterministicUuid('podpost:task-result', taskId);
+exports.taskResultId = taskResultId;
+const draftDeliveryId = (draftId) => deterministicUuid('podpost:draft', draftId);
+exports.draftDeliveryId = draftDeliveryId;
+const roomBotReplyId = (roomId, triggerId) => deterministicUuid('podpost:room-bot', `${roomId}:${triggerId}`);
+exports.roomBotReplyId = roomBotReplyId;
+const isUuid = (value) => typeof value === 'string' && UUID_RE.test(value);
+exports.isUuid = isUuid;
+
+  }],
+  "src/inbox.ts": [{"./bounded-storage":"src/bounded-storage.ts"}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.InboxStore = exports.CHAT_NOTIFIED_LIMIT = exports.CHAT_MARKS_LIMIT = exports.CHAT_META_BUDGET = exports.CHAT_LIMIT = exports.CHAT_META_KEY = exports.CHAT_CACHE_KEY = void 0;
+exports.pruneMarks = pruneMarks;
+exports.pruneNotified = pruneNotified;
+exports.pruneChatMeta = pruneChatMeta;
+exports.evictChatCache = evictChatCache;
+const bounded_storage_1 = require("./bounded-storage");
+exports.CHAT_CACHE_KEY = 'chat:cache:v2';
+exports.CHAT_META_KEY = 'chat:meta:v2';
+exports.CHAT_LIMIT = 500;
+exports.CHAT_META_BUDGET = 32 * 1024;
+exports.CHAT_MARKS_LIMIT = 500;
+exports.CHAT_NOTIFIED_LIMIT = 500;
+function pruneMarks(marks, limit = exports.CHAT_MARKS_LIMIT) {
+    const entries = Object.entries(marks);
+    if (entries.length <= limit)
+        return { ...marks };
+    entries.sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0));
+    return Object.fromEntries(entries.slice(0, limit));
+}
+function pruneNotified(notified, limit = exports.CHAT_NOTIFIED_LIMIT) {
+    const unique = [...new Set(notified.filter(item => typeof item === 'string' && !!item))];
+    return unique.length > limit ? unique.slice(-limit) : unique;
+}
+function pruneChatMeta(meta) {
+    const markEntries = Object.entries(meta.marks);
+    if (meta.notified.length > 50) {
+        return { ...meta, notified: meta.notified.slice(Math.ceil(meta.notified.length * 0.25)) };
+    }
+    if (markEntries.length > 50) {
+        markEntries.sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0));
+        const keep = Math.max(50, Math.floor(markEntries.length * 0.75));
+        return { ...meta, marks: Object.fromEntries(markEntries.slice(0, keep)) };
+    }
+    if (meta.notified.length > 0)
+        return { ...meta, notified: [] };
+    if (markEntries.length > 0) {
+        markEntries.sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0));
+        return { ...meta, marks: Object.fromEntries(markEntries.slice(0, Math.floor(markEntries.length / 2))) };
+    }
+    return null;
+}
+function evictChatCache(cache) {
+    const { messages } = cache;
+    if (!messages.length)
+        return null;
+    if (messages.length > 1) {
+        // Messages are sorted newest-first; drop the oldest synced entry first.
+        const dropCount = messages.length > 40 ? Math.max(1, Math.floor(messages.length * 0.1)) : 1;
+        return { messages: messages.slice(0, messages.length - dropCount) };
+    }
+    // Single remaining message still exceeds 160 KiB: compact card/text into a cache stub.
+    const only = messages[0];
+    if (only.card && Buffer.byteLength(only.card.content, 'utf8') > 4096) {
+        return { messages: [{ ...only, card: (0, bounded_storage_1.compactCardForCache)(only.card, 4096) }] };
+    }
+    if (only.text && Buffer.byteLength(only.text, 'utf8') > 4096) {
+        return { messages: [{ ...only, text: (0, bounded_storage_1.truncateUtf8)(only.text, 4096, '… [本地缓存已截断]') }] };
+    }
+    return { messages: [] };
+}
 // ---------------------------------------------------------------------------
-// Chat store: all threads in one array, persisted in orca.storage
+// Chat store: Tier 2 hot history cache + Tier 1 handled/notified metadata
 class InboxStore {
     orca;
     messages = [];
     unread = 0;
-    // Separate from the capped transcript so replaying an evicted card keeps its local state.
-    notified = new Set();
+    notified = [];
     marks = {};
-    /** Serializes writes so an older write can never overwrite a newer state. */
-    writing = Promise.resolve();
+    /** Serializes meta writes so an older write can never overwrite a newer state. */
+    writingMeta = Promise.resolve();
+    /** Serializes best-effort cache writes. */
+    writingCache = Promise.resolve();
     constructor(orca) {
         this.orca = orca;
     }
     async load() {
-        const raw = await this.orca.storage.get(CHAT_KEY);
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-            return;
-        const stored = raw;
-        this.notified = new Set(stored.notified ?? []);
-        this.marks = stored.marks ?? {};
-        if (Array.isArray(stored.messages)) {
-            this.messages = stored.messages;
-            this.recount();
+        const [rawMeta, rawCache] = await Promise.all([
+            this.orca.storage.get(exports.CHAT_META_KEY).catch(() => null),
+            this.orca.storage.get(exports.CHAT_CACHE_KEY).catch(() => null)
+        ]);
+        if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+            const stored = rawMeta;
+            this.marks = stored.marks && typeof stored.marks === 'object' ? pruneMarks(stored.marks) : {};
+            this.notified = Array.isArray(stored.notified) ? pruneNotified(stored.notified) : [];
         }
+        else {
+            this.marks = {};
+            this.notified = [];
+        }
+        if (rawCache && typeof rawCache === 'object' && !Array.isArray(rawCache)) {
+            const stored = rawCache;
+            if (Array.isArray(stored.messages)) {
+                this.messages = stored.messages
+                    .filter(m => m && typeof m.id === 'string' && m.sendState !== 'sending' && m.sendState !== 'failed')
+                    .slice(0, exports.CHAT_LIMIT);
+            }
+            else {
+                this.messages = [];
+            }
+        }
+        else {
+            this.messages = [];
+        }
+        this.recount();
     }
+    /** Appends a local system line or already-sent message to the Tier 2 hot cache. */
     async add(msg) {
         if (this.messages.some(item => item.id === msg.id && item.from === msg.from && item.to === msg.to))
             return false;
         this.messages = [msg, ...this.messages];
         this.trim();
         this.recount();
-        await this.persist();
+        await this.persistCache();
         return true;
     }
+    /** Merges server-authoritative messages into the Tier 2 hot cache and syncs server handled marks. */
     async merge(items, owner) {
         let changed = false;
+        let marksChanged = false;
+        const nextMarks = { ...this.marks };
         const known = new Map(this.messages.map(message => [message.id, message]));
         const fresh = [];
         for (const item of items) {
@@ -7974,6 +8410,9 @@ class InboxStore {
             if (!stored) {
                 known.set(item.id, item);
                 fresh.push(item);
+                if (item.to === owner && item.card && item.handled) {
+                    marksChanged = this.applyHandled(nextMarks, owner, item.id, true, item) || marksChanged;
+                }
                 continue;
             }
             if (stored.from !== item.from || stored.to !== item.to)
@@ -7993,111 +8432,112 @@ class InboxStore {
                 stored.claim = item.claim;
             else
                 delete stored.claim;
-            if (item.to === owner && item.card)
-                this.setHandled(owner, item.id, !!item.handled, stored);
-            changed ||= before !== JSON.stringify(this.forOwner(owner, stored));
+            if (item.sendState === 'sent') {
+                stored.sendState = 'sent';
+                delete stored.sendError;
+            }
+            if (item.to === owner && item.card) {
+                marksChanged = this.applyHandled(nextMarks, owner, item.id, !!item.handled, stored) || marksChanged;
+            }
+            changed ||= before !== JSON.stringify(this.forOwnerWith(owner, stored, nextMarks));
+        }
+        if (marksChanged) {
+            await this.commitMeta(nextMarks, this.notified).catch(error => {
+                this.orca.log(`warn chat meta merge persist failed: ${String(error)}`);
+            });
         }
         if (fresh.length) {
             this.messages = [...this.messages, ...fresh].sort((a, b) => b.at - a.at);
             this.trim();
         }
-        if (changed || fresh.length) {
+        if (changed || fresh.length || marksChanged) {
             this.recount();
-            await this.persist();
+            await this.persistCache();
         }
-        return { added: fresh.length, changed: changed || fresh.length > 0 };
+        return { added: fresh.length, changed: changed || fresh.length > 0 || marksChanged };
     }
     /** One stored message by id. */
     find(id) {
-        return this.messages.find((msg) => msg.id === id);
+        return this.messages.find(msg => msg.id === id);
     }
     markKey(owner, msg) {
         return JSON.stringify([owner, msg.from, msg.to, msg.id]);
     }
-    forOwner(owner, msg) {
-        const handled = this.marks[this.markKey(owner, msg)] ?? this.marks[JSON.stringify([owner, msg.id])];
+    forOwnerWith(owner, msg, marks) {
+        const handled = marks[this.markKey(owner, msg)] ?? marks[JSON.stringify([owner, msg.id])];
         return handled ? { ...msg, handled } : msg;
     }
+    forOwner(owner, msg) {
+        return this.forOwnerWith(owner, msg, this.marks);
+    }
+    applyHandled(marks, owner, id, handled, msg) {
+        const fallback = JSON.stringify([owner, id]);
+        const key = msg ? this.markKey(owner, msg) : fallback;
+        if (handled) {
+            if (marks[key] || marks[fallback])
+                return false;
+            marks[key] = { at: Date.now() };
+            return true;
+        }
+        const existed = key in marks || fallback in marks;
+        delete marks[key];
+        delete marks[fallback];
+        return existed;
+    }
+    /** Transactional Tier 1 metadata update: persists before updating memory. */
     async markHandled(owner, id, handled, allowEvicted = false) {
         const msg = this.messages.find(item => item.id === id && item.card && (item.from === owner || item.to === owner));
         if (!msg && !allowEvicted)
             return false;
-        if (!handled) {
-            for (const reply of this.messages) {
-                if (reply.from === owner && reply.handleOnDelivery === id)
-                    delete reply.handleOnDelivery;
-            }
-        }
-        this.setHandled(owner, id, handled, msg);
+        const nextMarks = { ...this.marks };
+        this.applyHandled(nextMarks, owner, id, handled, msg);
+        await this.commitMeta(nextMarks, this.notified);
         this.recount();
-        await this.persist();
         return true;
-    }
-    setHandled(owner, id, handled, msg) {
-        const fallback = JSON.stringify([owner, id]);
-        const key = msg ? this.markKey(owner, msg) : fallback;
-        if (handled)
-            this.marks[key] ??= { at: Date.now() };
-        else {
-            delete this.marks[key];
-            delete this.marks[fallback];
-        }
     }
     async confirmAutoReply(reply) {
         const { handleOnDelivery: sourceId, deliveryLine } = reply;
         if (!sourceId && !deliveryLine)
             return false;
-        delete reply.handleOnDelivery;
-        delete reply.deliveryLine;
         if (sourceId) {
             const source = this.messages.find(item => item.id === sourceId && item.card && item.from === reply.to && item.to === reply.from);
-            this.setHandled(reply.from, sourceId, true, source);
+            const nextMarks = { ...this.marks };
+            this.applyHandled(nextMarks, reply.from, sourceId, true, source);
+            await this.commitMeta(nextMarks, this.notified).catch(error => {
+                this.orca.log(`warn auto-reply handled mark persist failed: ${String(error)}`);
+            });
         }
         if (deliveryLine) {
             const id = 'auto-return:' + reply.id;
             if (!this.messages.some(item => item.id === id && item.to === reply.from)) {
-                this.messages = [{ id, threadId: reply.threadId, from: 'system', to: reply.from,
-                        type: 'system', systemText: deliveryLine, at: Date.now(), read: true }, ...this.messages];
+                this.messages = [{
+                        id, threadId: reply.threadId, from: 'system', to: reply.from,
+                        type: 'system', systemText: deliveryLine, at: Date.now(), read: true
+                    }, ...this.messages];
                 this.trim();
             }
         }
         this.recount();
-        await this.persist();
+        await this.persistCache();
         return true;
     }
     async remoteStatus(owner, event, final) {
         const msg = this.messages.find(m => m.id === event.cardId && m.from === owner && m.to === event.by && m.card);
         if (!msg?.card || (msg.remoteStatus?.at ?? 0) >= event.at)
             return;
-        msg.remoteStatus = event;
         const key = this.markKey(owner, msg);
-        const notify = final && !this.notified.has(key);
-        if (notify)
-            this.notified.add(key);
-        await this.persist();
+        const notify = final && !this.notified.includes(key);
+        if (notify) {
+            const nextNotified = pruneNotified([...this.notified, key]);
+            await this.commitMeta(this.marks, nextNotified).catch(error => {
+                this.orca.log(`warn remoteStatus notified persist failed: ${String(error)}`);
+            });
+        }
+        msg.remoteStatus = event;
+        await this.persistCache();
         return { notify, title: msg.card.title };
     }
-    /** Marks one outgoing message's persist state; true when it changed. */
-    async sendState(id, state, error) {
-        const message = this.find(id);
-        if (!message)
-            return false;
-        if (message.sendState === state && (state !== 'failed' || message.sendError === error))
-            return false;
-        message.sendState = state;
-        delete message.selfCopyPending;
-        if (state === 'sent') {
-            delete message.recipientStored;
-            this.trim();
-        }
-        if (state === 'failed')
-            message.sendError = error || '落库失败';
-        else
-            delete message.sendError;
-        await this.persist();
-        return true;
-    }
-    /** Marks a thread read; returns how many messages changed. */
+    /** Marks a thread read in Tier 2 hot cache; returns how many messages changed. */
     async acknowledge(anchor, outgoing) {
         let changed = 0;
         const field = outgoing ? 'peerRead' : 'read';
@@ -8111,26 +8551,48 @@ class InboxStore {
         }
         if (changed > 0) {
             this.recount();
-            await this.persist();
+            await this.persistCache();
         }
         return changed;
     }
-    /** The transcript cap must not evict an unfinished write or a message awaiting retry. */
     trim() {
-        if (this.messages.length > CHAT_LIMIT) {
-            this.messages = this.messages.filter((m, index) => index < CHAT_LIMIT || m.sendState === 'sending' || m.sendState === 'failed');
+        if (this.messages.length > exports.CHAT_LIMIT) {
+            this.messages = this.messages.slice(0, exports.CHAT_LIMIT);
         }
     }
     recount() {
-        this.unread = this.messages.filter((m) => !m.read && !this.forOwner(m.to, m).handled).length;
+        this.unread = this.messages.filter(m => !m.read && !this.forOwner(m.to, m).handled).length;
     }
-    persist() {
-        // Snapshots the fields at write time, so queued writes always store the latest state; a
-        // failed write does not poison the chain for the next one.
-        this.writing = this.writing
-            .catch(() => { })
-            .then(() => this.orca.storage.set(CHAT_KEY, { messages: this.messages, unread: this.unread, marks: this.marks, notified: [...this.notified] }));
-        return this.writing;
+    /** Copy-on-write Tier 1 persistence for `chat:meta:v2`. Memory updates only after disk succeeds. */
+    commitMeta(nextMarks, nextNotified) {
+        const task = this.writingMeta.catch(() => { }).then(async () => {
+            const candidate = {
+                unread: this.unread,
+                marks: pruneMarks(nextMarks),
+                notified: pruneNotified(nextNotified)
+            };
+            const saved = await (0, bounded_storage_1.putCriticalJson)(this.orca.storage, exports.CHAT_META_KEY, candidate, {
+                maxBytes: exports.CHAT_META_BUDGET,
+                prune: pruneChatMeta
+            });
+            this.marks = saved.marks;
+            this.notified = saved.notified;
+        });
+        this.writingMeta = task.catch(() => { });
+        return task;
+    }
+    /** Tier 2 best-effort persistence for `chat:cache:v2` (<= 160 KiB, never throws). */
+    persistCache() {
+        const task = this.writingCache.catch(() => { }).then(async () => {
+            const snapshot = { messages: this.messages.slice(0, exports.CHAT_LIMIT) };
+            await (0, bounded_storage_1.putBestEffortCache)(this.orca.storage, exports.CHAT_CACHE_KEY, snapshot, {
+                maxBytes: bounded_storage_1.CACHE_KEY_BUDGET,
+                evict: evictChatCache,
+                log: msg => this.orca.log(msg)
+            });
+        });
+        this.writingCache = task.catch(() => { });
+        return task;
     }
 }
 exports.InboxStore = InboxStore;
@@ -8343,7 +8805,7 @@ class KbService {
 exports.KbService = KbService;
 
   }],
-  "src/lite-client.ts": [{"./attachment-types":"src/attachment-types.ts","./backend":"src/backend.ts"}, function(require, module, exports, __metaUrl) {
+  "src/lite-client.ts": [{"./attachment-types":"src/attachment-types.ts","./backend":"src/backend.ts","./client-version":"src/client-version.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ServerStream = exports.SseParser = exports.LiteClient = exports.ServerError = exports.defaultFetch = void 0;
@@ -8353,31 +8815,49 @@ exports.parseSseBlock = parseSseBlock;
 const node_crypto_1 = require("node:crypto");
 const attachment_types_1 = require("./attachment-types");
 const backend_1 = require("./backend");
+const client_version_1 = require("./client-version");
 const defaultFetch = (url, init) => fetch(url, init);
 exports.defaultFetch = defaultFetch;
 class ServerError extends Error {
     status;
     code;
-    constructor(message, status, code) {
+    retryAfterMs;
+    constructor(message, status, code, retryAfterMs) {
         super(message);
         this.status = status;
         this.code = code;
+        this.retryAfterMs = retryAfterMs;
         this.name = 'ServerError';
     }
 }
 exports.ServerError = ServerError;
 const JSON_HEADERS = { 'content-type': 'application/json', accept: 'application/json' };
 const RETRIES = 3;
+function parseRetryAfterMs(header) {
+    if (!header)
+        return undefined;
+    const trimmed = header.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const seconds = Number(trimmed);
+        return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
+    }
+    const dateMs = Date.parse(trimmed);
+    if (!Number.isNaN(dateMs))
+        return Math.max(0, dateMs - Date.now());
+    return undefined;
+}
 class LiteClient {
     token;
     fetchImpl;
     owner;
     base;
-    constructor(server, token, fetchImpl = exports.defaultFetch, owner) {
+    clientVersion;
+    constructor(server, token, fetchImpl = exports.defaultFetch, owner, clientVersion = client_version_1.CLIENT_VERSION) {
         this.token = token;
         this.fetchImpl = fetchImpl;
         this.owner = owner;
         this.base = (0, backend_1.normalizeEndpoint)(server);
+        this.clientVersion = clientVersion;
     }
     get server() {
         return this.base;
@@ -8385,6 +8865,8 @@ class LiteClient {
     async request(method, path, body, options = {}) {
         const run = async () => {
             const headers = { accept: 'application/json' };
+            if (this.clientVersion)
+                headers['x-podpost-client-version'] = this.clientVersion;
             if (this.token)
                 headers.authorization = `Bearer ${this.token}`;
             let payload;
@@ -8406,13 +8888,17 @@ class LiteClient {
                     signal: AbortSignal.timeout(options.timeoutMs ?? 20_000)
                 });
             }
-            catch (error) {
+            catch {
                 throw new ServerError('无法连接 Lite 服务器', undefined, 'network');
             }
             const text = await response.text();
             if (!response.ok) {
                 let message = `服务器返回 HTTP ${response.status}`;
-                let code = response.status === 404 ? 'not_found' : response.status === 401 ? 'unauthorized' : 'unavailable';
+                let code = response.status === 404 ? 'not_found'
+                    : response.status === 401 ? 'unauthorized'
+                        : response.status === 426 ? 'upgrade_required'
+                            : response.status === 429 ? 'rate_limited'
+                                : 'unavailable';
                 try {
                     const parsed = JSON.parse(text);
                     if (typeof parsed.message === 'string' && parsed.message.trim())
@@ -8423,7 +8909,8 @@ class LiteClient {
                 catch {
                     // A proxy or a crash may answer plain text; keep the HTTP status message.
                 }
-                throw new ServerError(message, response.status, code);
+                const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+                throw new ServerError(message, response.status, code, retryAfterMs);
             }
             if (!text.trim())
                 return undefined;
@@ -8440,7 +8927,12 @@ class LiteClient {
         const answer = await this.request('GET', '/api/health', undefined, { retry: false });
         if (answer?.ok !== true)
             throw new ServerError('这不是 Podpost Lite 服务器');
-        return { ok: true, api: typeof answer.api === 'number' ? answer.api : 1, ...(answer.capabilities && { capabilities: answer.capabilities }) };
+        return {
+            ok: true,
+            api: typeof answer.api === 'number' ? answer.api : 1,
+            ...(answer.capabilities && { capabilities: answer.capabilities }),
+            ...(answer.clientVersionPolicy && { clientVersionPolicy: answer.clientVersionPolicy })
+        };
     }
     register(input) {
         return this.request('POST', '/api/register', input, { retry: false });
@@ -8448,10 +8940,10 @@ class LiteClient {
     login(input) {
         return this.request('POST', '/api/login', input, { retry: false });
     }
-    stream(handlers) {
+    stream(handlers, retry) {
         if (!this.token)
             throw new ServerError('Lite 未登录', 401, 'unauthorized');
-        return new ServerStream(this.base, this.token, this.fetchImpl, handlers);
+        return new ServerStream(this.base, this.token, this.fetchImpl, handlers, retry, this.clientVersion);
     }
     async listPeers(me) {
         const result = await this.me();
@@ -8471,7 +8963,8 @@ class LiteClient {
         return this.request('GET', `/api/messages?${query.toString()}`);
     }
     sendMessage(input) {
-        return this.request('POST', '/api/messages', input);
+        // OutboxService owns exponential backoff + Retry-After scheduling for DM sends.
+        return this.request('POST', '/api/messages', input, { retry: false });
     }
     markRead(id) {
         return this.request('POST', `/api/messages/${encodeURIComponent(id)}/read`, {});
@@ -8505,8 +8998,11 @@ class LiteClient {
         return this.request('GET', `/api/attachments/${encodeURIComponent(id)}/info`);
     }
     async attachmentHash(id, size) {
+        const headers = { authorization: `Bearer ${this.token}` };
+        if (this.clientVersion)
+            headers['x-podpost-client-version'] = this.clientVersion;
         const response = await this.fetchImpl(`${this.base}/api/attachments/${encodeURIComponent(id)}`, {
-            method: 'GET', headers: { authorization: `Bearer ${this.token}` },
+            method: 'GET', headers,
             redirect: 'error', signal: AbortSignal.timeout(120_000)
         });
         if (!response.ok || !response.body)
@@ -8527,6 +9023,8 @@ class LiteClient {
         if (!(0, attachment_types_1.validId)(id))
             throw new ServerError('附件无效');
         const headers = { accept: 'application/octet-stream' };
+        if (this.clientVersion)
+            headers['x-podpost-client-version'] = this.clientVersion;
         if (this.token)
             headers.authorization = `Bearer ${this.token}`;
         const args = { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(60_000) };
@@ -8592,7 +9090,7 @@ class LiteClient {
                 const member = action === 'bot_remove' ? fields.botId : 'user:' + (action === 'member_leave' ? this.owner : fields.username);
                 return this.request('DELETE', room + '/members/' + encodeURIComponent(String(member)));
             }
-            case 'message_send': return this.request('POST', room + '/messages', { ...fields, ...(triggerId && { triggerId }) });
+            case 'message_send': return this.request('POST', room + '/messages', { ...fields, ...(triggerId && { triggerId }) }, { retry: false });
             case 'message_list': return this.request('GET', room + '/messages' + query(fields));
             case 'message_get': return this.request('GET', room + '/messages/' + encodeURIComponent(String(fields.messageId)));
             case 'read_mark': return this.request('POST', room + '/read', fields);
@@ -8616,7 +9114,7 @@ class LiteClient {
     }
 }
 exports.LiteClient = LiteClient;
-/** Network failures, 5xx and 429 are worth another try; 4xx answers are not. */
+/** Network failures and 5xx are worth another try; 4xx (including 426) are not. */
 function retryable(error) {
     if (!(error instanceof ServerError))
         return true;
@@ -8634,7 +9132,11 @@ async function retryTransient(run, attempts = RETRIES) {
             last = error;
             if (!retryable(error) || attempt === attempts - 1)
                 throw error;
-            await new Promise(resolve => setTimeout(resolve, 300 * 2 ** attempt));
+            const base = 300 * 2 ** attempt;
+            const wait = error instanceof ServerError && error.retryAfterMs !== undefined
+                ? Math.min(Math.max(base, error.retryAfterMs), 5_000)
+                : base;
+            await new Promise(resolve => setTimeout(resolve, wait));
         }
     }
     throw last;
@@ -8667,6 +9169,7 @@ class SseParser {
     push(chunk) {
         this.buffer += chunk;
         const events = [];
+        let heartbeat = false;
         for (;;) {
             const boundary = /\r?\n\r?\n/.exec(this.buffer);
             if (!boundary) {
@@ -8679,32 +9182,39 @@ class SseParser {
             const event = parseSseBlock(block);
             if (event)
                 events.push(event);
+            else if (block.includes(': ping'))
+                heartbeat = true;
         }
-        return events;
+        return { events, heartbeat };
     }
 }
 exports.SseParser = SseParser;
-/** Reconnecting SSE reader; the worker translates its events for the panel. */
+/** Reconnecting SSE reader with transport-level fault isolation from storage and event handlers. */
 class ServerStream {
     base;
     token;
     fetchImpl;
     handlers;
     retry;
+    clientVersion;
     stopped = true;
     attempts = 0;
     timer = null;
     controller = null;
+    cursorTimer = null;
+    pendingCursor = null;
+    flushingCursor = false;
     /** Last server sequence, replayed by the server on reconnect. */
     lastId = null;
     constructor(base, token, fetchImpl, handlers, 
-    /** Test seam: shorten the first reconnect delay and the cap. */
-    retry = {}) {
+    /** Test seam: shorten reconnect delays and healthy window. */
+    retry = {}, clientVersion = client_version_1.CLIENT_VERSION) {
         this.base = base;
         this.token = token;
         this.fetchImpl = fetchImpl;
         this.handlers = handlers;
         this.retry = retry;
+        this.clientVersion = clientVersion;
     }
     connect() {
         if (!this.stopped)
@@ -8716,6 +9226,7 @@ class ServerStream {
     close() {
         this.stopped = true;
         this.clearTimer();
+        this.flushCursorNow();
         this.controller?.abort();
         this.controller = null;
         this.handlers.onState('disconnected');
@@ -8747,6 +9258,7 @@ class ServerStream {
         const controller = new AbortController();
         this.controller = controller;
         let heartbeat;
+        let healthyTimer;
         const watch = () => {
             clearTimeout(heartbeat);
             heartbeat = setTimeout(() => controller.abort(), 65_000);
@@ -8754,10 +9266,17 @@ class ServerStream {
         };
         watch();
         const headers = { accept: 'text/event-stream' };
+        if (this.clientVersion)
+            headers['x-podpost-client-version'] = this.clientVersion;
         if (this.token)
             headers.authorization = `Bearer ${this.token}`;
         try {
-            this.lastId ??= await this.handlers.loadCursor?.() ?? null;
+            if (this.lastId === null) {
+                this.lastId = await this.handlers.loadCursor?.().catch(error => {
+                    this.handlers.log(`warn SSE loadCursor failed: ${String(error)}`);
+                    return null;
+                }) ?? null;
+            }
             if (controller !== this.controller)
                 return;
             if (this.lastId)
@@ -8774,10 +9293,17 @@ class ServerStream {
                 throw new ServerError(`实时连接失败（HTTP ${response.status}）`, response.status);
             const baseline = response.headers.get('x-podpost-event-id');
             if (!this.lastId && baseline)
-                await this.checkpoint(baseline);
+                this.checkpoint(baseline);
             if (controller !== this.controller)
                 return;
-            this.attempts = 0;
+            // Only reset backoff attempts after the stream stays healthy for `healthyMs` (default 10s),
+            // or after a heartbeat ping lands cleanly. Immediate HTTP 200 disconnects must keep backing off.
+            const healthyMs = this.retry.healthyMs ?? 10_000;
+            healthyTimer = setTimeout(() => {
+                if (controller === this.controller && !this.stopped)
+                    this.attempts = 0;
+            }, healthyMs);
+            healthyTimer.unref?.();
             this.handlers.onState('connected');
             if (response.body) {
                 const decoder = new TextDecoder();
@@ -8786,25 +9312,41 @@ class ServerStream {
                     if (controller !== this.controller || this.stopped)
                         return;
                     watch();
-                    for (const event of parser.push(decoder.decode(chunk, { stream: true }))) {
+                    const parsed = parser.push(decoder.decode(chunk, { stream: true }));
+                    if (parsed.heartbeat)
+                        this.attempts = 0;
+                    for (const event of parsed.events) {
                         if (controller !== this.controller)
                             return;
                         if (event.event !== 'stream_reset' && event.id && this.lastId && Number(event.id) <= Number(this.lastId))
                             continue;
-                        await this.handlers.onEvent(event);
+                        try {
+                            await this.handlers.onEvent(event);
+                        }
+                        catch (eventError) {
+                            // Isolate business/storage handler failures from the SSE transport socket.
+                            this.handlers.log(`warn Lite SSE 事件处理异常 (${event.event}): ${String(eventError)}`);
+                            try {
+                                this.handlers.onEventError?.(event, eventError);
+                            }
+                            catch { /* Never let error hook kill the socket. */ }
+                        }
+                        // Advance in-memory cursor regardless of downstream handler failure so a poison event
+                        // cannot force a tight replay loop.
                         if (event.id && controller === this.controller)
-                            await this.checkpoint(event.id);
+                            this.checkpoint(event.id);
                     }
                 }
             }
         }
-        catch (error) {
+        catch {
             if (controller !== this.controller || this.stopped)
                 return;
             this.handlers.log('Lite SSE 连接中断，将重试');
         }
         finally {
             clearTimeout(heartbeat);
+            clearTimeout(healthyTimer);
             if (controller === this.controller)
                 this.controller = null;
         }
@@ -8813,11 +9355,44 @@ class ServerStream {
         this.handlers.onState('disconnected');
         this.schedule();
     }
-    async checkpoint(id) {
+    /** Updates in-memory `lastId` immediately, then schedules best-effort debounced cursor persistence. */
+    checkpoint(id) {
         if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)))
             return;
-        await this.handlers.saveCursor?.(id);
         this.lastId = id;
+        if (!this.handlers.saveCursor)
+            return;
+        this.pendingCursor = id;
+        const flushMs = this.retry.cursorFlushMs ?? 50;
+        if (flushMs <= 0) {
+            this.flushCursorNow();
+            return;
+        }
+        if (!this.cursorTimer) {
+            this.cursorTimer = setTimeout(() => {
+                this.cursorTimer = null;
+                this.flushCursorNow();
+            }, flushMs);
+            this.cursorTimer.unref?.();
+        }
+    }
+    flushCursorNow() {
+        if (this.cursorTimer) {
+            clearTimeout(this.cursorTimer);
+            this.cursorTimer = null;
+        }
+        if (this.flushingCursor || !this.pendingCursor || !this.handlers.saveCursor)
+            return;
+        const target = this.pendingCursor;
+        this.pendingCursor = null;
+        this.flushingCursor = true;
+        void this.handlers.saveCursor(target)
+            .catch(error => this.handlers.log(`warn SSE saveCursor(${target}) failed: ${String(error)}`))
+            .finally(() => {
+            this.flushingCursor = false;
+            if (this.pendingCursor && this.pendingCursor !== target)
+                this.flushCursorNow();
+        });
     }
 }
 exports.ServerStream = ServerStream;
@@ -10664,10 +11239,10 @@ class OrcaAgents {
 exports.OrcaAgents = OrcaAgents;
 
   }],
-  "src/orca-bridge.ts": [{"./card-text":"src/card-text.ts","./handoff-failure":"src/handoff-failure.ts","./work-store":"src/work-store.ts","./orca-tree":"src/orca-tree.ts","./windows-cli":"src/windows-cli.ts"}, function(require, module, exports, __metaUrl) {
+  "src/orca-bridge.ts": [{"./card-text":"src/card-text.ts","./bounded-storage":"src/bounded-storage.ts","./handoff-failure":"src/handoff-failure.ts","./idempotency":"src/idempotency.ts","./storage-migration":"src/storage-migration.ts","./work-store":"src/work-store.ts","./orca-tree":"src/orca-tree.ts","./windows-cli":"src/windows-cli.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OrcaBridge = exports.HandoffStore = exports.OrcaIdentity = exports.IdentityPicker = exports.OrcaCli = exports.nodeSpawn = exports.createOrcaSpawn = exports.OrcaBridgeError = exports.STALL_MS = exports.POLL_MS = exports.ORCA_BIN_ENV = exports.MAC_ORCA_BIN = exports.homeChat = exports.OrcaTreeSource = exports.buildTree = void 0;
+exports.OrcaBridge = exports.HandoffStore = exports.OrcaIdentity = exports.IdentityPicker = exports.OrcaCli = exports.nodeSpawn = exports.createOrcaSpawn = exports.OrcaBridgeError = exports.MAX_DELIVERY_ATTEMPTS = exports.STALL_MS = exports.POLL_MS = exports.ORCA_BIN_ENV = exports.MAC_ORCA_BIN = exports.homeChat = exports.OrcaTreeSource = exports.buildTree = void 0;
 exports.findOnPath = findOnPath;
 exports.orcaCandidates = orcaCandidates;
 exports.probeOrcaCli = probeOrcaCli;
@@ -10687,7 +11262,10 @@ const promises_1 = require("node:fs/promises");
 const node_os_1 = require("node:os");
 const node_path_1 = require("node:path");
 const card_text_1 = require("./card-text");
+const bounded_storage_1 = require("./bounded-storage");
 const handoff_failure_1 = require("./handoff-failure");
+const idempotency_1 = require("./idempotency");
+const storage_migration_1 = require("./storage-migration");
 const work_store_1 = require("./work-store");
 const orca_tree_1 = require("./orca-tree");
 const windows_cli_1 = require("./windows-cli");
@@ -10717,6 +11295,8 @@ const IDENTITY_RUN_KEY = 'orca-identity-run';
 /** Objective that marks a Run as Podpost's own, including its remote mirror. */
 const RUN_OBJECTIVE = 'Podpost 交接回信';
 const HANDOFFS_KEY = 'orca-handoffs';
+exports.MAX_DELIVERY_ATTEMPTS = 5;
+const DELIVERY_BACKOFF_BASE_MS = 20_000;
 const LOCAL = { kind: 'local' };
 const rec = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
 const recs = (value) => (Array.isArray(value) ? value.map(rec).filter((item) => item !== null) : []);
@@ -11295,32 +11875,94 @@ class OrcaIdentity {
     }
 }
 exports.OrcaIdentity = OrcaIdentity;
-/** Handoff entries in orca.storage; writes run one at a time. */
+function isEntryActive(entry) {
+    if (entry.delivered || entry.deliveryState === 'failed' || entry.deliveryState === 'delivered')
+        return false;
+    if (entry.handoff.roomId)
+        return true;
+    return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || !!entry.handoff.result);
+}
+function compactActiveEntry(entry) {
+    const next = { ...entry, handoff: { ...entry.handoff } };
+    // Never store the same body twice in both `report` and `handoff.result`.
+    if (next.handoff.result && next.report)
+        delete next.report;
+    if (typeof next.handoff.error === 'string' && Buffer.byteLength(next.handoff.error, 'utf8') > 2048) {
+        next.handoff.error = (0, bounded_storage_1.truncateUtf8)(next.handoff.error, 2048);
+    }
+    return next;
+}
+function pruneActiveEntries(entries) {
+    if (!entries.length)
+        return null;
+    // First strip large cached result/report bodies from active entries if they threaten the 64 KiB budget.
+    let shrunk = false;
+    const trimmed = entries.map(entry => {
+        const h = { ...entry.handoff };
+        const next = { ...entry, handoff: h };
+        if (typeof next.report === 'string' && Buffer.byteLength(next.report, 'utf8') > 1024) {
+            next.report = (0, bounded_storage_1.truncateUtf8)(next.report, 1024);
+            shrunk = true;
+        }
+        if (typeof h.result === 'string' && Buffer.byteLength(h.result, 'utf8') > 4096) {
+            h.result = (0, bounded_storage_1.truncateUtf8)(h.result, 4096);
+            shrunk = true;
+        }
+        return next;
+    });
+    if (shrunk)
+        return trimmed;
+    if (entries.length > 1)
+        return entries.slice(1);
+    return null;
+}
+/** Handoff entries split into Tier 1 active (`handoffs:active:v2` <= 64 KiB) and
+ *  Tier 2 recent compact summaries (`handoffs:recent:v2` <= 32 KiB); writes run one at a time. */
 class HandoffStore {
     storage;
+    log;
     tail = Promise.resolve();
-    constructor(storage) {
+    constructor(storage, log) {
         this.storage = storage;
+        this.log = log;
     }
     async list() {
         await this.tail;
-        return this.read();
+        const { active, recent } = await this.readBuckets();
+        const merged = new Map();
+        for (const item of recent)
+            merged.set(item.handoff.id, item);
+        for (const item of active)
+            merged.set(item.handoff.id, item);
+        return [...merged.values()];
     }
     put(entry) {
         const write = this.tail.then(async () => {
-            const entries = await this.read();
-            const index = entries.findIndex((item) => item.handoff.id === entry.handoff.id);
-            if (index < 0)
-                entries.push(entry);
-            else
-                entries[index] = entry;
-            await this.storage.set(HANDOFFS_KEY, entries);
+            const { active, recent } = await this.readBuckets();
+            const nextActive = active.filter(item => item.handoff.id !== entry.handoff.id);
+            const nextRecent = recent.filter(item => item.handoff.id !== entry.handoff.id);
+            if (isEntryActive(entry)) {
+                nextActive.push(compactActiveEntry(entry));
+            }
+            else {
+                nextRecent.unshift((0, storage_migration_1.compactCompletedHandoff)(entry));
+            }
+            nextRecent.sort((a, b) => (b.handoff.updatedAt ?? b.handoff.at) - (a.handoff.updatedAt ?? a.handoff.at));
+            const cappedRecent = nextRecent.slice(0, storage_migration_1.HANDOFFS_RECENT_LIMIT);
+            await (0, bounded_storage_1.putCriticalJson)(this.storage, storage_migration_1.HANDOFFS_ACTIVE_KEY, nextActive, {
+                maxBytes: storage_migration_1.HANDOFFS_ACTIVE_BUDGET,
+                prune: pruneActiveEntries
+            });
+            await (0, bounded_storage_1.putBestEffortCache)(this.storage, storage_migration_1.HANDOFFS_RECENT_KEY, cappedRecent, {
+                maxBytes: storage_migration_1.HANDOFFS_RECENT_BUDGET,
+                evict: list => (list.length > 0 ? list.slice(0, list.length - 1) : null),
+                log: this.log
+            });
         });
         this.tail = write.catch(() => { });
         return write;
     }
-    async read() {
-        const stored = await this.storage.get(HANDOFFS_KEY);
+    normalizeEntries(stored) {
         const entries = Array.isArray(stored) ? stored.filter(item => rec(item)?.handoff) : [];
         // Earlier versions stored provider replies wrapped by Orca as successful results.
         for (const { handoff } of entries) {
@@ -11335,6 +11977,29 @@ class HandoffStore {
             delete handoff.result;
         }
         return entries;
+    }
+    async readBuckets() {
+        const [rawActive, rawRecent] = await Promise.all([
+            this.storage.get(storage_migration_1.HANDOFFS_ACTIVE_KEY).catch(() => null),
+            this.storage.get(storage_migration_1.HANDOFFS_RECENT_KEY).catch(() => null)
+        ]);
+        if (rawActive !== null || rawRecent !== null) {
+            return {
+                active: this.normalizeEntries(rawActive),
+                recent: this.normalizeEntries(rawRecent)
+            };
+        }
+        // Transparent fallback for direct unit tests or pre-migration storage.
+        const legacy = this.normalizeEntries(await this.storage.get(HANDOFFS_KEY).catch(() => null));
+        const active = [];
+        const recent = [];
+        for (const entry of legacy) {
+            if (isEntryActive(entry))
+                active.push(entry);
+            else
+                recent.push(entry);
+        }
+        return { active, recent };
     }
 }
 exports.HandoffStore = HandoffStore;
@@ -11411,6 +12076,8 @@ class OrcaBridge {
     trees;
     store;
     now;
+    /** In-memory guard preventing same-process re-delivery even if storage.set fails after deliver(). */
+    deliveredIds = new Set();
     timer = null;
     polling = null;
     /** Coalesces status bursts into one activity refresh. */
@@ -11423,7 +12090,7 @@ class OrcaBridge {
         // The tree's `self` marker needs the identity workspace, which is chosen asynchronously;
         // it stays unmarked until the settings page or a handoff has picked one.
         this.trees = new orca_tree_1.OrcaTreeSource(deps.cli, '', this.now, deps.log, deps.treeChanged ?? (() => { }));
-        this.store = new HandoffStore(deps.storage);
+        this.store = new HandoffStore(deps.storage, deps.log);
     }
     /** Applies a saved CLI path, picks the identity workspace and opens its terminal; the
      *  tracking timer starts only if work is unfinished. */
@@ -11530,10 +12197,13 @@ class OrcaBridge {
         return (await this.store.list()).some((entry) => this.open(entry));
     }
     open(entry) {
+        if (entry.delivered || entry.deliveryState === 'failed' || entry.deliveryState === 'delivered' || this.deliveredIds.has(entry.handoff.id)) {
+            return false;
+        }
         // A failed handoff that still has a report must stay open until it is delivered.
         if (entry.handoff.roomId)
-            return !entry.delivered;
-        return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || (!!entry.handoff.result && !entry.delivered));
+            return true;
+        return entry.handoff.mode !== 'context' && (!['done', 'failed'].includes(entry.handoff.state) || !!entry.handoff.result);
     }
     /** Starts the 20s fallback heartbeat when an unfinished handoff exists; otherwise stops it. */
     async ensurePolling() {
@@ -11770,6 +12440,7 @@ class OrcaBridge {
     }
     async record(entry, line) {
         const { handoff } = entry;
+        entry.deliveryId ??= (0, idempotency_1.handoffDeliveryId)(handoff.id);
         if (!handoff.kbSource && handoff.autoSend && !handoff.roomId && handoff.cardId && this.deps.isIncomingCard?.(entry.owner, handoff.threadId, handoff.cardId)) {
             entry.incomingCard = true;
         }
@@ -11854,18 +12525,38 @@ class OrcaBridge {
                 await this.advanceWorker(next, mail);
         }
         const h = next.handoff;
+        next.deliveryId ??= (0, idempotency_1.handoffDeliveryId)(h.id);
         const moved = h.state !== before.state || h.result !== before.result || h.error !== before.error || h.failureKind !== before.failureKind;
         if (moved)
             h.updatedAt = this.now();
         const roomTerminal = h.roomId && ['done', 'failed', 'stalled'].includes(h.state);
-        const deliver = (roomTerminal || (h.state === 'done' || h.state === 'failed') && !!h.result) && !next.delivered && this.deps.me() === next.owner;
+        const alreadyDelivered = !!next.delivered || next.deliveryState === 'delivered' || next.deliveryState === 'failed' || this.deliveredIds.has(h.id);
+        const readyToRetry = (next.nextDeliveryAt ?? 0) <= this.now();
+        const deliver = (roomTerminal || (h.state === 'done' || h.state === 'failed') && !!h.result) && !alreadyDelivered && readyToRetry && this.deps.me() === next.owner;
         if (deliver) {
             try {
-                await this.deps.deliver(next.owner, h, next.incomingCard);
+                await this.deps.deliver(next.owner, h, next.incomingCard, next.deliveryId);
+                this.deliveredIds.add(h.id);
                 next.delivered = true;
+                next.deliveryState = 'delivered';
+                delete next.nextDeliveryAt;
             }
             catch (error) {
-                this.deps.log(`orca deliver ${h.id}: ${String(error)}`);
+                const attempts = (next.deliveryAttempts ?? 0) + 1;
+                next.deliveryAttempts = attempts;
+                this.deps.log(`orca deliver ${h.id} (attempt ${attempts}/${exports.MAX_DELIVERY_ATTEMPTS}): ${String(error)}`);
+                if (attempts >= exports.MAX_DELIVERY_ATTEMPTS) {
+                    this.deliveredIds.add(h.id);
+                    next.delivered = true;
+                    next.deliveryState = 'failed';
+                    delete next.nextDeliveryAt;
+                    await this.deps.deliverFallbackDraft?.(next.owner, h, error instanceof Error ? error.message : String(error)).catch(fallbackError => this.deps.log(`orca fallback draft ${h.id}: ${String(fallbackError)}`));
+                }
+                else {
+                    const base = this.deps.deliveryBackoffMs ?? DELIVERY_BACKOFF_BASE_MS;
+                    next.deliveryState = 'pending';
+                    next.nextDeliveryAt = this.now() + base * 2 ** (attempts - 1);
+                }
             }
         }
         if (JSON.stringify(next) === JSON.stringify(entry))
@@ -12383,6 +13074,393 @@ class OrcaTreeSource {
 exports.OrcaTreeSource = OrcaTreeSource;
 
   }],
+  "src/outbox.ts": [{"./bounded-storage":"src/bounded-storage.ts"}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.OutboxService = exports.OUTBOX_SENT_LRU_LIMIT = exports.OUTBOX_MAX_CONCURRENT = exports.OUTBOX_MAX_ATTEMPTS = exports.OUTBOX_ITEM_BUDGET = exports.OUTBOX_INDEX_BUDGET = exports.OUTBOX_ITEM_PREFIX = exports.OUTBOX_INDEX_KEY = void 0;
+exports.outboxItemKey = outboxItemKey;
+const bounded_storage_1 = require("./bounded-storage");
+exports.OUTBOX_INDEX_KEY = 'outbox:index:v2';
+exports.OUTBOX_ITEM_PREFIX = 'outbox:item:';
+exports.OUTBOX_INDEX_BUDGET = 32 * 1024;
+exports.OUTBOX_ITEM_BUDGET = 96 * 1024;
+exports.OUTBOX_MAX_ATTEMPTS = 5;
+exports.OUTBOX_MAX_CONCURRENT = 3;
+exports.OUTBOX_SENT_LRU_LIMIT = 500;
+const DEFAULT_BASE_BACKOFF_MS = 2_000;
+const DEFAULT_MAX_BACKOFF_MS = 32_000;
+function outboxItemKey(id) {
+    return exports.OUTBOX_ITEM_PREFIX + id;
+}
+class OutboxService {
+    deps;
+    entries = new Map();
+    uploadPercents = new Map();
+    inFlight = new Set();
+    sentIds = new Set();
+    writing = Promise.resolve();
+    timer = null;
+    disposed = false;
+    constructor(deps) {
+        this.deps = deps;
+    }
+    now() {
+        return this.deps.now ? this.deps.now() : Date.now();
+    }
+    get maxAttempts() {
+        return this.deps.maxAttempts ?? exports.OUTBOX_MAX_ATTEMPTS;
+    }
+    get maxConcurrent() {
+        return this.deps.maxConcurrent ?? exports.OUTBOX_MAX_CONCURRENT;
+    }
+    backoffMs(attempt, retryAfterMs) {
+        const base = this.deps.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+        const cap = this.deps.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+        const exp = Math.min(base * 2 ** Math.max(0, attempt - 1), cap);
+        const rand = this.deps.jitter ? this.deps.jitter() : Math.random();
+        const jittered = Math.round(exp * (1 + Math.max(0, Math.min(1, rand)) * 0.25));
+        return Math.max(jittered, retryAfterMs ?? 0);
+    }
+    serialize(work) {
+        const next = this.writing.catch(() => { }).then(work);
+        this.writing = next.catch(() => { });
+        return next;
+    }
+    rememberSent(id) {
+        this.sentIds.delete(id);
+        this.sentIds.add(id);
+        while (this.sentIds.size > exports.OUTBOX_SENT_LRU_LIMIT) {
+            const oldest = this.sentIds.values().next().value;
+            if (!oldest)
+                break;
+            this.sentIds.delete(oldest);
+        }
+    }
+    wasSent(id) {
+        return this.sentIds.has(id);
+    }
+    has(id) {
+        return this.entries.has(id);
+    }
+    find(id) {
+        return this.entries.get(id);
+    }
+    /** Converts active outbox entries for `owner` into ChatMessage views for the panel. */
+    listMessages(owner) {
+        const out = [];
+        for (const entry of this.entries.values()) {
+            if (entry.owner !== owner)
+                continue;
+            const uploadPercent = this.uploadPercents.get(entry.id);
+            const message = {
+                id: entry.id,
+                threadId: entry.threadId,
+                from: entry.owner,
+                to: entry.to,
+                type: entry.type,
+                ...(entry.type === 'card' ? { card: entry.card } : { text: entry.text }),
+                ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
+                at: entry.at,
+                read: true,
+                sendState: entry.state === 'failed' ? 'failed' : 'sending',
+                ...(entry.state === 'failed' && entry.lastError ? { sendError: entry.lastError } : {}),
+                ...(uploadPercent !== undefined ? { uploadPercent } : {})
+            };
+            out.push(message);
+        }
+        return out.sort((a, b) => b.at - a.at);
+    }
+    failedCount(owner) {
+        let count = 0;
+        for (const entry of this.entries.values()) {
+            if (owner && entry.owner !== owner)
+                continue;
+            if (entry.state === 'failed')
+                count += 1;
+        }
+        return count;
+    }
+    async load() {
+        await this.serialize(async () => {
+            this.entries.clear();
+            this.uploadPercents.clear();
+            const rawIndex = await this.deps.storage.get(exports.OUTBOX_INDEX_KEY);
+            const ids = Array.isArray(rawIndex) ? [...new Set(rawIndex.filter((v) => typeof v === 'string' && !!v))] : [];
+            const surviving = [];
+            let dirtyIndex = false;
+            for (const id of ids) {
+                const raw = await this.deps.storage.get(outboxItemKey(id));
+                if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+                    dirtyIndex = true;
+                    continue;
+                }
+                const entry = { ...raw };
+                if (!entry.id || !entry.owner || !entry.to) {
+                    dirtyIndex = true;
+                    continue;
+                }
+                // Any item left in 'sending' from a prior crash returns to 'queued' on startup.
+                if (entry.state === 'sending')
+                    entry.state = 'queued';
+                this.entries.set(entry.id, entry);
+                surviving.push(entry.id);
+            }
+            if (dirtyIndex) {
+                await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, exports.OUTBOX_INDEX_KEY, surviving, { maxBytes: exports.OUTBOX_INDEX_BUDGET }).catch(error => this.deps.log(`outbox index repair failed: ${String(error)}`));
+            }
+        });
+    }
+    /** Idempotent WAL enqueue: writes item + index to Tier 1 storage BEFORE mutating memory.
+     *  If persistence fails, memory stays completely clean (zero ghost 'sending' entries). */
+    async enqueue(input) {
+        const result = await this.serialize(async () => {
+            const existing = this.entries.get(input.id);
+            if (existing)
+                return { entry: existing, duplicate: true };
+            if (this.sentIds.has(input.id))
+                return { duplicate: true };
+            const entry = {
+                id: input.id,
+                owner: input.owner,
+                to: input.to,
+                threadId: input.to,
+                type: input.type,
+                ...(input.type === 'card' ? { card: input.card } : { text: input.text }),
+                ...(input.attachments?.length ? { attachments: [...input.attachments] } : {}),
+                at: input.at ?? this.now(),
+                state: 'queued',
+                attempts: 0,
+                ...(input.handleOnDelivery ? { handleOnDelivery: input.handleOnDelivery } : {}),
+                ...(input.deliveryLine ? { deliveryLine: input.deliveryLine } : {})
+            };
+            const nextIndex = [...this.entries.keys(), entry.id];
+            await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, outboxItemKey(entry.id), entry, { maxBytes: exports.OUTBOX_ITEM_BUDGET });
+            try {
+                await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, exports.OUTBOX_INDEX_KEY, nextIndex, { maxBytes: exports.OUTBOX_INDEX_BUDGET });
+            }
+            catch (error) {
+                // Roll back the orphaned item key so storage stays consistent with memory.
+                await this.deps.storage.delete(outboxItemKey(entry.id)).catch(() => { });
+                throw error;
+            }
+            this.entries.set(entry.id, entry);
+            return { entry, duplicate: false };
+        });
+        if (!result.duplicate) {
+            this.deps.onChanged();
+            this.kick();
+        }
+        return result;
+    }
+    /** Manual user retry for a terminal 'failed' item. Preserves the same idempotent id. */
+    async retry(owner, id) {
+        const changed = await this.serialize(async () => {
+            const existing = this.entries.get(id);
+            if (!existing || existing.owner !== owner || existing.state !== 'failed')
+                return false;
+            const next = { ...existing, state: 'queued', attempts: 0 };
+            delete next.nextRetryAt;
+            delete next.lastError;
+            delete next.terminalError;
+            await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, outboxItemKey(id), next, { maxBytes: exports.OUTBOX_ITEM_BUDGET });
+            this.entries.set(id, next);
+            return true;
+        });
+        if (changed) {
+            this.deps.onChanged();
+            this.kick();
+        }
+        return changed;
+    }
+    /** Explicitly discards a pending or failed outbox item. */
+    async discard(owner, id) {
+        const removed = await this.serialize(async () => {
+            const existing = this.entries.get(id);
+            if (!existing || existing.owner !== owner)
+                return false;
+            const nextIndex = [...this.entries.keys()].filter(item => item !== id);
+            await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, exports.OUTBOX_INDEX_KEY, nextIndex, { maxBytes: exports.OUTBOX_INDEX_BUDGET });
+            await this.deps.storage.delete(outboxItemKey(id)).catch(() => { });
+            this.entries.delete(id);
+            this.uploadPercents.delete(id);
+            return true;
+        });
+        if (removed)
+            this.deps.onChanged();
+        return removed;
+    }
+    /** Clears `handleOnDelivery` on any pending reply if the user manually un-marks the source card. */
+    async clearHandleOnDelivery(owner, sourceId) {
+        await this.serialize(async () => {
+            for (const [id, entry] of this.entries) {
+                if (entry.owner !== owner || entry.handleOnDelivery !== sourceId)
+                    continue;
+                const next = { ...entry };
+                delete next.handleOnDelivery;
+                await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, outboxItemKey(id), next, { maxBytes: exports.OUTBOX_ITEM_BUDGET });
+                this.entries.set(id, next);
+            }
+        });
+    }
+    /** Schedules eligible outbox items up to `maxConcurrent`, honoring backoff `nextRetryAt`. */
+    kick() {
+        if (this.disposed)
+            return;
+        const owner = this.deps.me();
+        if (!owner)
+            return;
+        const now = this.now();
+        let earliestWait = null;
+        for (const entry of this.entries.values()) {
+            if (entry.owner !== owner)
+                continue;
+            if (this.inFlight.has(entry.id))
+                continue;
+            if (entry.state === 'failed')
+                continue;
+            if (entry.state === 'retry_wait') {
+                const due = entry.nextRetryAt ?? 0;
+                if (due > now) {
+                    earliestWait = earliestWait === null ? due : Math.min(earliestWait, due);
+                    continue;
+                }
+            }
+            if (this.inFlight.size >= this.maxConcurrent) {
+                earliestWait = earliestWait === null ? now + 200 : Math.min(earliestWait, now + 200);
+                break;
+            }
+            void this.runOne(entry.id);
+        }
+        this.scheduleTimer(earliestWait);
+    }
+    scheduleTimer(targetAt) {
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        if (this.disposed || targetAt === null)
+            return;
+        const delay = Math.max(10, targetAt - this.now());
+        this.timer = setTimeout(() => {
+            this.timer = null;
+            this.kick();
+        }, delay);
+        this.timer.unref?.();
+    }
+    async updateEntry(id, mutate) {
+        return this.serialize(async () => {
+            const current = this.entries.get(id);
+            if (!current)
+                return null;
+            const next = mutate({ ...current });
+            if (!next)
+                return null;
+            await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, outboxItemKey(id), next, { maxBytes: exports.OUTBOX_ITEM_BUDGET });
+            this.entries.set(id, next);
+            return next;
+        });
+    }
+    async finalizeSent(id) {
+        return this.serialize(async () => {
+            const existing = this.entries.get(id);
+            if (!existing)
+                return null;
+            this.rememberSent(id);
+            const nextIndex = [...this.entries.keys()].filter(item => item !== id);
+            await (0, bounded_storage_1.putCriticalJson)(this.deps.storage, exports.OUTBOX_INDEX_KEY, nextIndex, { maxBytes: exports.OUTBOX_INDEX_BUDGET }).catch(error => this.deps.log(`outbox index remove ${id} failed: ${String(error)}`));
+            await this.deps.storage.delete(outboxItemKey(id)).catch(() => { });
+            this.entries.delete(id);
+            this.uploadPercents.delete(id);
+            return existing;
+        });
+    }
+    async runOne(id) {
+        if (this.inFlight.has(id) || this.disposed)
+            return;
+        const snapshot = this.entries.get(id);
+        if (!snapshot || snapshot.state === 'failed')
+            return;
+        if (this.deps.me() !== snapshot.owner)
+            return;
+        this.inFlight.add(id);
+        try {
+            const active = await this.updateEntry(id, current => {
+                if (current.state === 'failed')
+                    return null;
+                return { ...current, state: 'sending' };
+            }).catch(error => {
+                this.deps.log(`outbox state update ${id} failed: ${String(error)}`);
+                return snapshot;
+            });
+            if (!active || this.deps.me() !== active.owner)
+                return;
+            const result = await this.deps.deliver(active, percent => {
+                if (this.uploadPercents.get(id) !== percent) {
+                    this.uploadPercents.set(id, percent);
+                    this.deps.onChanged();
+                }
+            });
+            if (this.deps.me() !== active.owner)
+                return;
+            const committed = await this.finalizeSent(id);
+            if (committed) {
+                await this.deps.onSent(committed, result).catch(error => {
+                    this.deps.log(`outbox post-send ${id} failed: ${String(error)}`);
+                });
+                this.deps.onChanged();
+            }
+        }
+        catch (error) {
+            if (this.deps.me() !== snapshot.owner)
+                return;
+            const info = this.deps.classifyError(snapshot, error);
+            this.deps.log(`Podpost outbox send ${id} failed (retryable=${info.retryable}): ${info.message}`);
+            await this.updateEntry(id, current => {
+                const attempts = current.attempts + 1;
+                if (info.retryable && attempts < this.maxAttempts) {
+                    return {
+                        ...current,
+                        state: 'retry_wait',
+                        attempts,
+                        nextRetryAt: this.now() + this.backoffMs(attempts, info.retryAfterMs),
+                        lastError: info.message
+                    };
+                }
+                return {
+                    ...current,
+                    state: 'failed',
+                    attempts,
+                    nextRetryAt: undefined,
+                    lastError: info.message,
+                    terminalError: !info.retryable
+                };
+            }).catch(persistError => {
+                this.deps.log(`outbox failure checkpoint ${id} failed: ${String(persistError)}`);
+                const current = this.entries.get(id);
+                if (current) {
+                    current.state = 'failed';
+                    current.attempts += 1;
+                    current.lastError = info.message;
+                }
+            });
+            this.deps.onChanged();
+        }
+        finally {
+            this.inFlight.delete(id);
+            this.kick();
+        }
+    }
+    dispose() {
+        this.disposed = true;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+    }
+}
+exports.OutboxService = OutboxService;
+
+  }],
   "src/protocol.ts": [{}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -12405,13 +13483,15 @@ exports.ROOM_CARD_CLAIM_MS = 600_000;
 exports.ROOM_PAGE_MAX = 100;
 
   }],
-  "src/rooms.ts": [{"./attachments":"src/attachments.ts","./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
+  "src/rooms.ts": [{"./attachments":"src/attachments.ts","./bounded-storage":"src/bounded-storage.ts","./util":"src/util.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RoomPresenceQueries = exports.RoomService = exports.encodedKey = exports.RoomStore = void 0;
+exports.evictRoomCache = evictRoomCache;
 exports.bindLocalBot = bindLocalBot;
 exports.botKey = botKey;
 const attachments_1 = require("./attachments");
+const bounded_storage_1 = require("./bounded-storage");
 const util_1 = require("./util");
 const CARD_META_VERSION = 1;
 function cardFields(room) {
@@ -12421,21 +13501,57 @@ function cardFields(room) {
     return { ...summary, ...(typeof hasCards === 'boolean' && { hasCards }),
         ...(hasCards !== false && typeof title === 'string' && title && { lastCardTitle: title }) };
 }
+/** Evicts oldest messages first; compacts a single oversized card/text into a cache stub. */
+function evictRoomCache(cache) {
+    const { messages } = cache;
+    if (!messages.length)
+        return null;
+    if (messages.length > 1) {
+        const drop = messages.length > 20 ? Math.max(1, Math.floor(messages.length * 0.2)) : 1;
+        return { ...cache, messages: messages.slice(drop) };
+    }
+    const only = messages[0];
+    if (only.type === 'card' && Buffer.byteLength(only.card.content, 'utf8') > 4096) {
+        return { ...cache, messages: [{ ...only, card: (0, bounded_storage_1.compactCardForCache)(only.card, 4096) }] };
+    }
+    if (only.type !== 'card' && Buffer.byteLength(only.text, 'utf8') > 4096) {
+        return { ...cache, messages: [{ ...only, text: (0, bounded_storage_1.truncateUtf8)(only.text, 4096, '… [本地缓存已截断]') }] };
+    }
+    return { ...cache, messages: [] };
+}
 class RoomStore {
     storage;
+    log;
     prefix;
-    constructor(storage, owner) {
+    constructor(storage, owner, log) {
         this.storage = storage;
+        this.log = log;
         this.prefix = 'rooms-cache:' + encodeURIComponent(owner) + ':';
     }
     async ids() {
         return (await this.storage.keys()).filter(key => key.startsWith(this.prefix)).map(key => key.slice(this.prefix.length));
     }
     async get(id) {
-        return await this.storage.get(this.prefix + id);
+        try {
+            const raw = await this.storage.get(this.prefix + id);
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+                return null;
+            const candidate = raw;
+            if (!candidate.room?.id || !Array.isArray(candidate.messages))
+                return null;
+            return candidate;
+        }
+        catch {
+            return null;
+        }
     }
+    /** Tier 2 best-effort room hot cache (<= 160 KiB); never throws into RoomService or SSE. */
     async put(cache) {
-        await this.storage.set(this.prefix + cache.room.id, cache);
+        await (0, bounded_storage_1.putBestEffortCache)(this.storage, this.prefix + cache.room.id, cache, {
+            maxBytes: bounded_storage_1.CACHE_KEY_BUDGET,
+            evict: evictRoomCache,
+            log: this.log
+        });
     }
     async remove(id) { await this.storage.delete(this.prefix + id); }
 }
@@ -12591,10 +13707,7 @@ class RoomService {
                         const before = recent.at(-1)?.seq === through ? recent[0].seq : through + 1;
                         await this.backfillCard(room.id, before);
                     }
-                    // Each IPC result fits by itself. Keep the combined room + page below the storage wire limit.
                     const storedRoom = { hasCards: false, ...this.withCardHint(room, previous) };
-                    while (recent.length && new TextEncoder().encode(JSON.stringify([storedRoom, recent])).length > 950_000)
-                        recent.shift();
                     this.check();
                     await this.store.put({ room: storedRoom, through, messages: recent, cardMetaVersion: CARD_META_VERSION });
                     this.deps.changed(room.id);
@@ -14765,7 +15878,7 @@ const runtime_1 = require("./runtime");
 const security_1 = require("./security");
 const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB (supports chunked 30MB attachment staging)
 const SSE_HEARTBEAT_MS = 25_000;
-const PODPOST_VERSION = '0.5.0';
+const PODPOST_VERSION = '0.5.1';
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#123A4D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8 H18 A3 3 0 0 1 21 11 V15 A3 3 0 0 1 18 18 H11 L7 21 V18 H6 A3 3 0 0 1 3 15 V11 A3 3 0 0 1 6 8"/><circle cx="8.5" cy="13" r="0.6" fill="#123A4D"/><circle cx="12" cy="13" r="0.6" fill="#123A4D"/><circle cx="15.5" cy="13" r="0.6" fill="#123A4D"/><path d="M9 8 C10.5 6.8 11.6 5 12 2.8 C13 4.6 14.2 6.6 15.5 8"/></svg>`;
 function sendJson(res, status, body, extraHeaders = {}) {
     const text = JSON.stringify(body);
@@ -15144,17 +16257,397 @@ async function startStandaloneServer(options = {}) {
 }
 
   }],
-  "src/tasks.ts": [{"./work-store":"src/work-store.ts"}, function(require, module, exports, __metaUrl) {
+  "src/storage-migration.ts": [{"./bounded-storage":"src/bounded-storage.ts","./card-status":"src/card-status.ts","./idempotency":"src/idempotency.ts","./inbox":"src/inbox.ts","./outbox":"src/outbox.ts","./rooms":"src/rooms.ts","./work-store":"src/work-store.ts"}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.HANDOFFS_RECENT_LIMIT = exports.HANDOFFS_RECENT_BUDGET = exports.HANDOFFS_ACTIVE_BUDGET = exports.HANDOFFS_RECENT_KEY = exports.HANDOFFS_ACTIVE_KEY = exports.LEGACY_CARD_STATUS_KEY = exports.LEGACY_WORK_KEY = exports.LEGACY_HANDOFFS_KEY = exports.LEGACY_CHAT_KEY = exports.STORAGE_SCHEMA_VERSION = exports.STORAGE_SCHEMA_VERSION_KEY = void 0;
+exports.compactCompletedHandoff = compactCompletedHandoff;
+exports.migrateAccountStorage = migrateAccountStorage;
+const bounded_storage_1 = require("./bounded-storage");
+const card_status_1 = require("./card-status");
+const idempotency_1 = require("./idempotency");
+const inbox_1 = require("./inbox");
+const outbox_1 = require("./outbox");
+const rooms_1 = require("./rooms");
+const work_store_1 = require("./work-store");
+exports.STORAGE_SCHEMA_VERSION_KEY = 'storage.schema-version';
+exports.STORAGE_SCHEMA_VERSION = 2;
+exports.LEGACY_CHAT_KEY = 'chat';
+exports.LEGACY_HANDOFFS_KEY = 'orca-handoffs';
+exports.LEGACY_WORK_KEY = 'private-work';
+exports.LEGACY_CARD_STATUS_KEY = 'card-status-outbox';
+exports.HANDOFFS_ACTIVE_KEY = 'handoffs:active:v2';
+exports.HANDOFFS_RECENT_KEY = 'handoffs:recent:v2';
+exports.HANDOFFS_ACTIVE_BUDGET = 64 * 1024;
+exports.HANDOFFS_RECENT_BUDGET = 32 * 1024;
+exports.HANDOFFS_RECENT_LIMIT = 50;
+function autoResultDedupKey(msg) {
+    if (!msg.card || !msg.card.tags.includes('agent-result'))
+        return null;
+    const reTag = msg.card.tags.find(tag => tag.startsWith('re:')) ?? '';
+    return JSON.stringify([msg.from, msg.to, msg.card.title, reTag]);
+}
+/** Compact summary for a completed/delivered handoff stored in Tier 2 `handoffs:recent:v2`. */
+function compactCompletedHandoff(entry) {
+    const { report: _dropped, ...rest } = entry;
+    const handoff = { ...entry.handoff };
+    if (typeof handoff.result === 'string' && Buffer.byteLength(handoff.result, 'utf8') > 512) {
+        handoff.result = (0, bounded_storage_1.truncateUtf8)(handoff.result, 512);
+    }
+    if (typeof handoff.error === 'string' && Buffer.byteLength(handoff.error, 'utf8') > 1024) {
+        handoff.error = (0, bounded_storage_1.truncateUtf8)(handoff.error, 1024);
+    }
+    return { ...rest, handoff };
+}
+function isLegacyHandoffOpen(entry) {
+    const h = entry.handoff;
+    if (!h)
+        return false;
+    if (h.roomId)
+        return !entry.delivered;
+    return h.mode !== 'context' && (!['done', 'failed'].includes(h.state ?? '') || (!!h.result && !entry.delivered));
+}
+async function migrateAccountStorage(storage, log) {
+    const summary = {
+        migrated: false,
+        outboxExtracted: 0,
+        duplicatesCollapsed: 0,
+        handoffsActive: 0,
+        handoffsRecent: 0,
+        roomsTrimmed: 0
+    };
+    const version = await storage.get(exports.STORAGE_SCHEMA_VERSION_KEY).catch(() => null);
+    if (version === exports.STORAGE_SCHEMA_VERSION)
+        return summary;
+    // 1. Migrate legacy `chat` -> `outbox:item:*` + `outbox:index:v2` + `chat:meta:v2` + `chat:cache:v2`
+    try {
+        const rawChat = await storage.get(exports.LEGACY_CHAT_KEY);
+        if (rawChat && typeof rawChat === 'object' && !Array.isArray(rawChat)) {
+            const legacy = rawChat;
+            const allMessages = Array.isArray(legacy.messages) ? legacy.messages : [];
+            const pending = [];
+            const synced = [];
+            for (const msg of allMessages) {
+                if (!msg || typeof msg.id !== 'string' || !msg.from || !msg.to)
+                    continue;
+                if ((msg.sendState === 'sending' || msg.sendState === 'failed') && msg.type !== 'system') {
+                    pending.push(msg);
+                }
+                else {
+                    const { handleOnDelivery: _h, deliveryLine: _d, ...clean } = msg;
+                    synced.push(clean);
+                }
+            }
+            // Deduplicate identical legacy unsent `agent-result` cards (from pre-fix burst loops).
+            const seenAuto = new Set();
+            const existingIndexRaw = await storage.get(outbox_1.OUTBOX_INDEX_KEY).catch(() => null);
+            const outboxIds = new Set(Array.isArray(existingIndexRaw) ? existingIndexRaw.filter((v) => typeof v === 'string' && !!v) : []);
+            // Sort oldest-first so we preserve the earliest attempt.
+            pending.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+            for (const msg of pending) {
+                const dedup = autoResultDedupKey(msg);
+                if (dedup) {
+                    if (seenAuto.has(dedup)) {
+                        summary.duplicatesCollapsed += 1;
+                        continue;
+                    }
+                    seenAuto.add(dedup);
+                }
+                if (outboxIds.has(msg.id))
+                    continue;
+                const entry = {
+                    id: msg.id,
+                    owner: msg.from,
+                    to: msg.to,
+                    threadId: msg.threadId || msg.to,
+                    type: msg.type === 'card' ? 'card' : 'text',
+                    ...(msg.type === 'card' ? { card: msg.card } : { text: msg.text }),
+                    ...(msg.attachments?.length ? { attachments: [...msg.attachments] } : {}),
+                    at: typeof msg.at === 'number' ? msg.at : Date.now(),
+                    state: msg.sendState === 'failed' ? 'failed' : 'queued',
+                    attempts: 0,
+                    ...(msg.sendError ? { lastError: msg.sendError } : {}),
+                    ...(msg.handleOnDelivery ? { handleOnDelivery: msg.handleOnDelivery } : {}),
+                    ...(msg.deliveryLine ? { deliveryLine: msg.deliveryLine } : {})
+                };
+                try {
+                    await (0, bounded_storage_1.putCriticalJson)(storage, (0, outbox_1.outboxItemKey)(entry.id), entry, { maxBytes: outbox_1.OUTBOX_ITEM_BUDGET });
+                    outboxIds.add(entry.id);
+                    summary.outboxExtracted += 1;
+                }
+                catch (error) {
+                    log(`warn migration skipped oversized outbox item ${entry.id}: ${String(error)}`);
+                }
+            }
+            if (outboxIds.size > 0) {
+                await (0, bounded_storage_1.putCriticalJson)(storage, outbox_1.OUTBOX_INDEX_KEY, [...outboxIds], { maxBytes: outbox_1.OUTBOX_INDEX_BUDGET });
+            }
+            const existingMeta = await storage.get(inbox_1.CHAT_META_KEY).catch(() => null);
+            if (!existingMeta) {
+                const marks = legacy.marks && typeof legacy.marks === 'object' ? (0, inbox_1.pruneMarks)(legacy.marks) : {};
+                const notified = Array.isArray(legacy.notified) ? (0, inbox_1.pruneNotified)(legacy.notified) : [];
+                await (0, bounded_storage_1.putCriticalJson)(storage, inbox_1.CHAT_META_KEY, {
+                    unread: typeof legacy.unread === 'number' ? legacy.unread : 0,
+                    marks,
+                    notified
+                }, { maxBytes: inbox_1.CHAT_META_BUDGET, prune: inbox_1.pruneChatMeta });
+            }
+            const existingCache = await storage.get(inbox_1.CHAT_CACHE_KEY).catch(() => null);
+            if (!existingCache) {
+                synced.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+                await (0, bounded_storage_1.putBestEffortCache)(storage, inbox_1.CHAT_CACHE_KEY, { messages: synced.slice(0, inbox_1.CHAT_LIMIT) }, {
+                    maxBytes: bounded_storage_1.CACHE_KEY_BUDGET,
+                    evict: inbox_1.evictChatCache,
+                    log
+                });
+            }
+            await storage.delete(exports.LEGACY_CHAT_KEY);
+            summary.migrated = true;
+        }
+    }
+    catch (error) {
+        log(`warn migration of legacy chat failed: ${String(error)}`);
+    }
+    // 2. Migrate legacy `orca-handoffs` -> `handoffs:active:v2` + `handoffs:recent:v2`
+    try {
+        const rawHandoffs = await storage.get(exports.LEGACY_HANDOFFS_KEY);
+        if (Array.isArray(rawHandoffs)) {
+            const valid = rawHandoffs.filter(item => item && typeof item === 'object' && !Array.isArray(item) && item.handoff?.id);
+            const active = [];
+            const recent = [];
+            for (const raw of valid) {
+                const entry = { ...raw };
+                const h = entry.handoff;
+                if (isLegacyHandoffOpen(entry)) {
+                    if (!entry.deliveryId)
+                        entry.deliveryId = (0, idempotency_1.handoffDeliveryId)(h.id);
+                    // Avoid storing duplicated report alongside result.
+                    if (h.result && entry.report)
+                        delete entry.report;
+                    active.push(entry);
+                }
+                else {
+                    recent.push(compactCompletedHandoff(entry));
+                }
+            }
+            recent.sort((a, b) => {
+                const ha = a.handoff;
+                const hb = b.handoff;
+                return (hb.updatedAt ?? hb.at ?? 0) - (ha.updatedAt ?? ha.at ?? 0);
+            });
+            const trimmedRecent = recent.slice(0, exports.HANDOFFS_RECENT_LIMIT);
+            if (!(await storage.get(exports.HANDOFFS_ACTIVE_KEY).catch(() => null))) {
+                await (0, bounded_storage_1.putCriticalJson)(storage, exports.HANDOFFS_ACTIVE_KEY, active, {
+                    maxBytes: exports.HANDOFFS_ACTIVE_BUDGET,
+                    prune: list => {
+                        if (list.length <= 1)
+                            return null;
+                        return list.slice(1);
+                    }
+                });
+            }
+            if (!(await storage.get(exports.HANDOFFS_RECENT_KEY).catch(() => null))) {
+                await (0, bounded_storage_1.putBestEffortCache)(storage, exports.HANDOFFS_RECENT_KEY, trimmedRecent, {
+                    maxBytes: exports.HANDOFFS_RECENT_BUDGET,
+                    evict: list => (list.length > 0 ? list.slice(0, list.length - 1) : null),
+                    log
+                });
+            }
+            summary.handoffsActive = active.length;
+            summary.handoffsRecent = trimmedRecent.length;
+            await storage.delete(exports.LEGACY_HANDOFFS_KEY);
+            summary.migrated = true;
+        }
+    }
+    catch (error) {
+        log(`warn migration of legacy orca-handoffs failed: ${String(error)}`);
+    }
+    // 3. Migrate legacy `private-work` -> `work:v2`
+    try {
+        const rawWork = await storage.get(exports.LEGACY_WORK_KEY);
+        if (rawWork && typeof rawWork === 'object' && !Array.isArray(rawWork)) {
+            const legacy = rawWork;
+            const work = {
+                tasks: Array.isArray(legacy.tasks) ? legacy.tasks : [],
+                drafts: Array.isArray(legacy.drafts) ? legacy.drafts : []
+            };
+            if (!(await storage.get(work_store_1.WORK_KEY).catch(() => null))) {
+                await (0, bounded_storage_1.putCriticalJson)(storage, work_store_1.WORK_KEY, (0, work_store_1.compactWork)(work), {
+                    maxBytes: work_store_1.WORK_BUDGET,
+                    prune: work_store_1.pruneWorkForBudget
+                });
+            }
+            await storage.delete(exports.LEGACY_WORK_KEY);
+            summary.migrated = true;
+        }
+    }
+    catch (error) {
+        log(`warn migration of legacy private-work failed: ${String(error)}`);
+    }
+    // 4. Migrate legacy `card-status-outbox` -> `card-status:v2`
+    try {
+        const rawStatus = await storage.get(exports.LEGACY_CARD_STATUS_KEY);
+        if (rawStatus && typeof rawStatus === 'object' && !Array.isArray(rawStatus)) {
+            if (!(await storage.get(card_status_1.CARD_STATUS_KEY).catch(() => null))) {
+                const pruned = (0, card_status_1.pruneCardStatuses)(rawStatus);
+                await (0, bounded_storage_1.putCriticalJson)(storage, card_status_1.CARD_STATUS_KEY, pruned, {
+                    maxBytes: card_status_1.CARD_STATUS_BUDGET,
+                    prune: current => {
+                        const entries = Object.entries(current);
+                        if (entries.length <= 1)
+                            return null;
+                        const sent = entries.filter(([, value]) => !value.pending).sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0));
+                        if (sent.length) {
+                            const pending = entries.filter(([, value]) => value.pending);
+                            return Object.fromEntries([...pending, ...sent.slice(0, Math.floor(sent.length / 2))]);
+                        }
+                        return Object.fromEntries(entries.slice(0, Math.floor(entries.length / 2)));
+                    }
+                });
+            }
+            await storage.delete(exports.LEGACY_CARD_STATUS_KEY);
+            summary.migrated = true;
+        }
+    }
+    catch (error) {
+        log(`warn migration of legacy card-status-outbox failed: ${String(error)}`);
+    }
+    // 5. Prune `result-missing` in place
+    try {
+        const rawMissing = await storage.get(work_store_1.MISSING_KEY);
+        if (rawMissing && typeof rawMissing === 'object' && !Array.isArray(rawMissing)) {
+            const pruned = (0, work_store_1.pruneMissingNotices)(rawMissing);
+            await (0, bounded_storage_1.putCriticalJson)(storage, work_store_1.MISSING_KEY, pruned, { maxBytes: work_store_1.MISSING_BUDGET });
+        }
+    }
+    catch (error) {
+        log(`warn pruning result-missing failed: ${String(error)}`);
+    }
+    // 6. Audit & trim existing `rooms-cache:*` entries (<= 160 KiB) and drop corrupt caches
+    try {
+        const keys = await storage.keys();
+        for (const key of keys) {
+            if (!key.startsWith('rooms-cache:'))
+                continue;
+            let raw;
+            try {
+                raw = await storage.get(key);
+            }
+            catch {
+                await storage.delete(key).catch(() => { });
+                summary.roomsTrimmed += 1;
+                continue;
+            }
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !raw.room?.id || !Array.isArray(raw.messages)) {
+                await storage.delete(key).catch(() => { });
+                summary.roomsTrimmed += 1;
+                continue;
+            }
+            const bytes = Buffer.byteLength(JSON.stringify(raw), 'utf8');
+            if (bytes > bounded_storage_1.CACHE_KEY_BUDGET) {
+                await (0, bounded_storage_1.putBestEffortCache)(storage, key, raw, {
+                    maxBytes: bounded_storage_1.CACHE_KEY_BUDGET,
+                    evict: rooms_1.evictRoomCache,
+                    log
+                });
+                summary.roomsTrimmed += 1;
+                summary.migrated = true;
+            }
+        }
+    }
+    catch (error) {
+        log(`warn rooms-cache audit failed: ${String(error)}`);
+    }
+    await storage.set(exports.STORAGE_SCHEMA_VERSION_KEY, exports.STORAGE_SCHEMA_VERSION).catch(error => {
+        log(`warn schema version write failed: ${String(error)}`);
+    });
+    return summary;
+}
+
+  }],
+  "src/sync-coordinator.ts": [{}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SyncCoordinator = void 0;
+class SyncCoordinator {
+    options;
+    running = null;
+    timer = null;
+    pendingReason = null;
+    lastStartAt = 0;
+    disposed = false;
+    constructor(options) {
+        this.options = options;
+    }
+    now() {
+        return this.options.now ? this.options.now() : Date.now();
+    }
+    get minIntervalMs() {
+        return this.options.minIntervalMs ?? 2_000;
+    }
+    /** Requests a coalesced sync pass; overlapping or burst calls merge into at most one trailing run. */
+    trigger(reason) {
+        if (this.disposed)
+            return;
+        if (this.running) {
+            this.pendingReason = reason;
+            return;
+        }
+        const elapsed = this.now() - this.lastStartAt;
+        if (this.lastStartAt > 0 && elapsed < this.minIntervalMs) {
+            this.pendingReason = reason;
+            if (!this.timer) {
+                const wait = Math.max(10, this.minIntervalMs - elapsed);
+                this.timer = setTimeout(() => {
+                    this.timer = null;
+                    const next = this.pendingReason;
+                    this.pendingReason = null;
+                    if (next)
+                        this.execute(next);
+                }, wait);
+                this.timer.unref?.();
+            }
+            return;
+        }
+        this.execute(reason);
+    }
+    execute(reason) {
+        if (this.disposed || this.running)
+            return;
+        this.lastStartAt = this.now();
+        this.running = this.options.run(reason)
+            .catch(error => this.options.log(`warn sync(${reason}) failed: ${String(error)}`))
+            .finally(() => {
+            this.running = null;
+            if (!this.disposed && this.pendingReason) {
+                const next = this.pendingReason;
+                this.pendingReason = null;
+                this.trigger(next);
+            }
+        });
+    }
+    dispose() {
+        this.disposed = true;
+        this.pendingReason = null;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+    }
+}
+exports.SyncCoordinator = SyncCoordinator;
+
+  }],
+  "src/tasks.ts": [{"./idempotency":"src/idempotency.ts","./work-store":"src/work-store.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TaskRunner = void 0;
 exports.terminalText = terminalText;
-// Agent results: wait for the result file, fall back to the terminal tail, return it once.
+// Agent results: wait for the result file, fall back to the terminal tail, return it once with deterministic UUIDv5.
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
+const idempotency_1 = require("./idempotency");
 const work_store_1 = require("./work-store");
-/** Lines of the agent terminal read when no result file ever appears. */
-const RESULT_TERMINAL_LINES = 200;
 /** ANSI CSI/OSC sequences and lone escapes, which `terminal.read` can still carry. */
 const ANSI_SEQUENCE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-_])/g;
 /** A line with no words: a bare shell prompt, a rule, or a spinner. */
@@ -15274,6 +16767,7 @@ class TaskRunner {
                 ...(failed ? ['agent-result-failed'] : [])
             ]
         });
+        const deliveryId = (0, idempotency_1.taskResultId)(task.taskId);
         await this.sendBack(task.autoSend !== false, {
             id: `result-${task.taskId}`,
             version: 1,
@@ -15286,7 +16780,7 @@ class TaskRunner {
             card
         }, fromTerminal
             ? { sent: `结果文件未生成，已用终端输出发回给 ${task.threadId}（终端捕获）`, drafted: 'agent 已完成，结果（终端捕获）已放入待审批' }
-            : { sent: `已自动发回给 ${task.threadId}`, drafted: 'agent 已完成，结果已放入待审批' }, task.cardId);
+            : { sent: `已自动发回给 ${task.threadId}`, drafted: 'agent 已完成，结果已放入待审批' }, deliveryId, task.cardId);
         if (fromTerminal) {
             // There is no file to archive: the terminal kept the only copy.
         }
@@ -15301,31 +16795,22 @@ class TaskRunner {
         }
         await this.deps.work.handled(task.terminalId);
     }
-    /** The shared result-return path: send the card to the colleague, or file it in 待审批. */
-    async sendBack(autoSend, draft, lines, sourceId, incomingCard) {
+    /** The shared result-return path: send the card to the colleague with deterministic id, or file it in 待审批. */
+    async sendBack(autoSend, draft, lines, deliveryId, sourceId, incomingCard) {
         if (autoSend) {
-            await this.deps.chat.sendMessage({ to: draft.to, card: draft.card }, { owner: draft.owner, sourceId, incomingCard, deliveryLine: lines.sent });
+            await this.deps.chat.sendMessage({ id: deliveryId, to: draft.to, card: draft.card }, { owner: draft.owner, sourceId, incomingCard, deliveryLine: lines.sent });
         }
         else {
             await this.deps.work.addDraft(draft);
             await this.deps.chat.systemLine(draft.to, lines.drafted);
         }
     }
-    /** A bot reply or worker result returns through the same path; only real text reaches here. */
-    async deliverHandoff(owner, handoff, incomingCard) {
-        if (handoff.roomId) {
-            if (!this.deps.deliverRoom)
-                throw new Error('群回信服务未就绪');
-            return this.deps.deliverRoom(owner, handoff);
-        }
-        const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId;
-        if (!peer)
-            return;
+    buildHandoffDraft(owner, handoff, peer, failureNote) {
         const sourceId = handoff.kbSource ? undefined : handoff.cardId;
         const target = handoff.target;
         const agent = target.kind === 'bot' ? `bot:${target.bot}` : target.agent;
         const failed = handoff.state === 'failed';
-        await this.sendBack(handoff.autoSend, {
+        const draft = {
             id: `handoff-${handoff.id}`,
             version: 1,
             owner,
@@ -15342,13 +16827,42 @@ class TaskRunner {
                     'agent-result',
                     target.kind === 'bot' ? 'orca-bot' : target.kind === 'agent' ? 'orca-agent' : 'orca-worker',
                     ...(failed ? ['handoff-failed'] : []),
+                    ...(failureNote ? ['auto-return-failed'] : []),
                     ...(sourceId ? [`re:${sourceId}`] : [])
                 ]
             }),
-            ...(failed && handoff.failureKind && handoff.failureKind !== 'other'
-                ? { failureKind: handoff.failureKind, ...(handoff.error ? { failureError: handoff.error } : {}) }
-                : {})
-        }, { sent: `${agent} 的结果已自动发回给 ${peer}`, drafted: `${agent} 的结果已放入待审批` }, sourceId, incomingCard);
+            ...(failureNote
+                ? { failureKind: 'other', failureError: failureNote }
+                : failed && handoff.failureKind && handoff.failureKind !== 'other'
+                    ? { failureKind: handoff.failureKind, ...(handoff.error ? { failureError: handoff.error } : {}) }
+                    : {})
+        };
+        return { draft, agent, sourceId };
+    }
+    /** A bot reply or worker result returns through the same path; only real text reaches here. */
+    async deliverHandoff(owner, handoff, incomingCard, deliveryId) {
+        if (handoff.roomId) {
+            if (!this.deps.deliverRoom)
+                throw new Error('群回信服务未就绪');
+            return this.deps.deliverRoom(owner, handoff);
+        }
+        const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId;
+        if (!peer)
+            return;
+        const { draft, agent, sourceId } = this.buildHandoffDraft(owner, handoff, peer);
+        const id = deliveryId ?? (0, idempotency_1.handoffDeliveryId)(handoff.id);
+        await this.sendBack(handoff.autoSend, draft, { sent: `${agent} 的结果已自动发回给 ${peer}`, drafted: `${agent} 的结果已放入待审批` }, id, sourceId, incomingCard);
+    }
+    /** Fallback after 5 failed auto-return attempts: moves result to 待审批 and stops background retries. */
+    async draftFailedHandoff(owner, handoff, reason) {
+        if (handoff.roomId)
+            return;
+        const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId;
+        if (!peer || !handoff.result)
+            return;
+        const { draft, agent } = this.buildHandoffDraft(owner, handoff, peer, `自动回传连续失败：${reason}`);
+        await this.deps.work.addDraft(draft);
+        await this.deps.chat.systemLine(peer, `${agent} 的自动回传连续失败，已停止后台重试并转为待审批草稿`);
     }
     /** Tells the thread once that no result was found, leaving `resultHandled` false so a
      *  later compensation pass can still send a file that shows up late. */
@@ -15501,6 +17015,71 @@ function parseTime(value) {
 }
 
   }],
+  "src/version-policy.ts": [{}, function(require, module, exports, __metaUrl) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CLIENT_VERSION_FALLBACK = void 0;
+exports.parseSemver = parseSemver;
+exports.compareSemver = compareSemver;
+exports.evaluateVersionPolicy = evaluateVersionPolicy;
+exports.CLIENT_VERSION_FALLBACK = '0.5.1';
+function parseSemver(raw) {
+    if (typeof raw !== 'string')
+        return null;
+    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim());
+    if (!match)
+        return null;
+    return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ?? ''];
+}
+/** Returns -1 when a < b, 0 when a == b, 1 when a > b. Returns null if either is invalid. */
+function compareSemver(a, b) {
+    const pa = parseSemver(a);
+    const pb = parseSemver(b);
+    if (!pa || !pb)
+        return null;
+    for (let i = 0; i < 3; i++) {
+        if (pa[i] < pb[i])
+            return -1;
+        if (pa[i] > pb[i])
+            return 1;
+    }
+    if (!pa[3] && !pb[3])
+        return 0;
+    if (!pa[3])
+        return 1;
+    if (!pb[3])
+        return -1;
+    return pa[3] < pb[3] ? -1 : pa[3] > pb[3] ? 1 : 0;
+}
+function evaluateVersionPolicy(currentVersion, policy) {
+    if (!policy)
+        return { level: 'ok', message: '' };
+    if (policy.minVersion) {
+        const cmp = compareSemver(currentVersion, policy.minVersion);
+        if (cmp !== null && cmp < 0) {
+            return {
+                level: 'required',
+                targetVersion: policy.recommendedVersion || policy.minVersion,
+                message: policy.upgradeMessage || `当前 Podpost 版本（${currentVersion}）过低，请尽快升级至 ${policy.recommendedVersion || policy.minVersion} 或更高版本。`,
+                ...(policy.downloadUrl ? { downloadUrl: policy.downloadUrl } : {})
+            };
+        }
+    }
+    if (policy.recommendedVersion) {
+        const cmp = compareSemver(currentVersion, policy.recommendedVersion);
+        if (cmp !== null && cmp < 0) {
+            return {
+                level: 'recommended',
+                targetVersion: policy.recommendedVersion,
+                message: policy.upgradeMessage || `发现 Podpost 新版本 ${policy.recommendedVersion}（当前 ${currentVersion}），建议尽快升级以获得稳定性与消息防重修复。`,
+                ...(policy.downloadUrl ? { downloadUrl: policy.downloadUrl } : {})
+            };
+        }
+    }
+    return { level: 'ok', message: '' };
+}
+
+  }],
   "src/windows-cli.ts": [{}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -15564,15 +17143,75 @@ function windowsCliPaths(path) {
 }
 
   }],
-  "src/work-store.ts": [{}, function(require, module, exports, __metaUrl) {
+  "src/work-store.ts": [{"./bounded-storage":"src/bounded-storage.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.WorkStore = void 0;
+exports.WorkStore = exports.MISSING_TTL_MS = exports.MISSING_BUDGET = exports.WORK_BUDGET = exports.WORK_KEY = exports.MISSING_KEY = void 0;
 exports.normalizeCard = normalizeCard;
+exports.compactWork = compactWork;
+exports.pruneWorkForBudget = pruneWorkForBudget;
+exports.pruneMissingNotices = pruneMissingNotices;
+const bounded_storage_1 = require("./bounded-storage");
 /** orca.storage key of the task ids already told their result file is missing. */
-const MISSING_KEY = 'result-missing';
+exports.MISSING_KEY = 'result-missing';
+exports.WORK_KEY = 'work:v2';
+exports.WORK_BUDGET = 96 * 1024;
+exports.MISSING_BUDGET = 16 * 1024;
+exports.MISSING_TTL_MS = 7 * 86_400_000;
+const MISSING_LIMIT = 100;
+const COMPLETED_KEEP_LIMIT = 30;
 function normalizeCard(card) {
     return { kind: card.kind === 'todo' ? 'todo' : 'info', title: card.title.trim(), content: card.content.trim(), tags: [...new Set(card.tags.map(tag => tag.trim()).filter(Boolean))] };
+}
+function compactWork(work) {
+    const activeTasks = work.tasks.filter(task => !task.resultHandled);
+    const completedTasks = work.tasks
+        .filter(task => task.resultHandled)
+        .sort((a, b) => b.at - a.at)
+        .slice(0, COMPLETED_KEEP_LIMIT)
+        .map(task => ({ ...task, prompt: (0, bounded_storage_1.truncateUtf8)(task.prompt, 512) }));
+    const pendingDrafts = work.drafts.filter(draft => !draft.handled);
+    const handledDrafts = work.drafts
+        .filter(draft => !!draft.handled)
+        .sort((a, b) => (b.handled?.at ?? b.at) - (a.handled?.at ?? a.at))
+        .slice(0, COMPLETED_KEEP_LIMIT)
+        .map(draft => ({
+        ...draft,
+        request: (0, bounded_storage_1.truncateUtf8)(draft.request, 512),
+        card: (0, bounded_storage_1.compactCardForCache)(draft.card, 1024)
+    }));
+    return {
+        tasks: [...activeTasks, ...completedTasks],
+        drafts: [...pendingDrafts, ...handledDrafts]
+    };
+}
+function pruneWorkForBudget(work) {
+    const handled = work.drafts.filter(d => !!d.handled);
+    if (handled.length > 0) {
+        handled.sort((a, b) => (b.handled?.at ?? b.at) - (a.handled?.at ?? a.at));
+        const keep = handled.slice(0, Math.max(0, Math.floor(handled.length / 2)));
+        return { ...work, drafts: [...work.drafts.filter(d => !d.handled), ...keep] };
+    }
+    const completed = work.tasks.filter(t => t.resultHandled);
+    if (completed.length > 0) {
+        completed.sort((a, b) => b.at - a.at);
+        const keep = completed.slice(0, Math.max(0, Math.floor(completed.length / 2)));
+        return { ...work, tasks: [...work.tasks.filter(t => !t.resultHandled), ...keep] };
+    }
+    // Last resort: drop oldest pending draft only if still over budget with multiple pending drafts.
+    if (work.drafts.length > 1) {
+        const sorted = [...work.drafts].sort((a, b) => a.at - b.at);
+        return { ...work, drafts: sorted.slice(1) };
+    }
+    return null;
+}
+function pruneMissingNotices(notices, now = Date.now()) {
+    const cutoff = now - exports.MISSING_TTL_MS;
+    const fresh = Object.entries(notices)
+        .filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && at >= cutoff)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MISSING_LIMIT);
+    return Object.fromEntries(fresh);
 }
 class WorkStore {
     orca;
@@ -15581,15 +17220,22 @@ class WorkStore {
         this.orca = orca;
     }
     async all() {
-        const stored = await this.orca.storage.get('private-work');
-        return stored ?? { tasks: [], drafts: [] };
+        const stored = await this.orca.storage.get(exports.WORK_KEY);
+        if (stored && typeof stored === 'object' && Array.isArray(stored.tasks) && Array.isArray(stored.drafts)) {
+            return { tasks: [...stored.tasks], drafts: [...stored.drafts] };
+        }
+        return { tasks: [], drafts: [] };
     }
     async list(owner) {
         await this.tail;
         const work = await this.all();
         const drafts = work.drafts.filter(draft => draft.owner === owner).sort((a, b) => a.at - b.at);
         const handledDrafts = drafts.filter(draft => draft.handled);
-        return { tasks: work.tasks.filter(task => task.owner === owner), drafts: drafts.filter(draft => !draft.handled), ...(handledDrafts.length ? { handledDrafts } : {}) };
+        return {
+            tasks: work.tasks.filter(task => task.owner === owner),
+            drafts: drafts.filter(draft => !draft.handled),
+            ...(handledDrafts.length ? { handledDrafts } : {})
+        };
     }
     change(action) {
         const write = this.tail.then(async () => {
@@ -15597,7 +17243,11 @@ class WorkStore {
             const changed = await action(work);
             if (!changed)
                 return;
-            await this.orca.storage.set('private-work', work);
+            const compacted = compactWork(work);
+            await (0, bounded_storage_1.putCriticalJson)(this.orca.storage, exports.WORK_KEY, compacted, {
+                maxBytes: exports.WORK_BUDGET,
+                prune: pruneWorkForBudget
+            });
             this.orca.panels.post('work.changed', { owner: changed.owner });
             return changed.result;
         });
@@ -15630,11 +17280,21 @@ class WorkStore {
      *  so a compensation pass retries the result without repeating the message. */
     noteMissing(taskId) {
         const write = this.tail.then(async () => {
-            const notices = await this.orca.storage.get(MISSING_KEY) ?? {};
+            const now = Date.now();
+            const raw = await this.orca.storage.get(exports.MISSING_KEY) ?? {};
+            const notices = pruneMissingNotices(raw, now);
             if (notices[taskId] !== undefined)
                 return false;
-            notices[taskId] = Date.now();
-            await this.orca.storage.set(MISSING_KEY, notices);
+            notices[taskId] = now;
+            await (0, bounded_storage_1.putCriticalJson)(this.orca.storage, exports.MISSING_KEY, pruneMissingNotices(notices, now), {
+                maxBytes: exports.MISSING_BUDGET,
+                prune: current => {
+                    const entries = Object.entries(current).sort((a, b) => b[1] - a[1]);
+                    if (entries.length <= 1)
+                        return null;
+                    return Object.fromEntries(entries.slice(0, Math.floor(entries.length / 2)));
+                }
+            });
             return true;
         });
         this.tail = write.catch(() => { });
@@ -15695,7 +17355,7 @@ class WorkStore {
 exports.WorkStore = WorkStore;
 
   }],
-  "src/worker.ts": [{"./mcp-account":"src/mcp-account.ts","./backend":"src/backend.ts","./lite-client":"src/lite-client.ts","./attachments":"src/attachments.ts","./agent-ui":"src/agent-ui.ts","./orca-bridge":"src/orca-bridge.ts","./orca-agents":"src/orca-agents.ts","./host/orca-adapter":"src/host/orca-adapter.ts","./mcp-agents":"src/mcp-agents.ts","./mcp-remote":"src/mcp-remote.ts","./mcp-service":"src/mcp-service.ts","./card-status":"src/card-status.ts","./work-store":"src/work-store.ts","./inbox":"src/inbox.ts","./token-store":"src/token-store.ts","./avatar":"src/avatar.ts","./hidden-conversations":"src/hidden-conversations.ts","./hindsight":"src/hindsight.ts","./kb":"src/kb.ts","./chat":"src/chat.ts","./rooms":"src/rooms.ts","./bot-router":"src/bot-router.ts","./drafts":"src/drafts.ts","./tasks":"src/tasks.ts","./notify":"src/notify.ts","./session":"src/session.ts","./util":"src/util.ts","./card-text":"src/card-text.ts"}, function(require, module, exports, __metaUrl) {
+  "src/worker.ts": [{"./mcp-account":"src/mcp-account.ts","./backend":"src/backend.ts","./lite-client":"src/lite-client.ts","./attachments":"src/attachments.ts","./client-version":"src/client-version.ts","./storage-migration":"src/storage-migration.ts","./sync-coordinator":"src/sync-coordinator.ts","./agent-ui":"src/agent-ui.ts","./orca-bridge":"src/orca-bridge.ts","./orca-agents":"src/orca-agents.ts","./host/orca-adapter":"src/host/orca-adapter.ts","./mcp-agents":"src/mcp-agents.ts","./mcp-remote":"src/mcp-remote.ts","./mcp-service":"src/mcp-service.ts","./card-status":"src/card-status.ts","./work-store":"src/work-store.ts","./inbox":"src/inbox.ts","./token-store":"src/token-store.ts","./avatar":"src/avatar.ts","./hidden-conversations":"src/hidden-conversations.ts","./hindsight":"src/hindsight.ts","./kb":"src/kb.ts","./chat":"src/chat.ts","./rooms":"src/rooms.ts","./bot-router":"src/bot-router.ts","./drafts":"src/drafts.ts","./tasks":"src/tasks.ts","./notify":"src/notify.ts","./session":"src/session.ts","./util":"src/util.ts","./card-text":"src/card-text.ts"}, function(require, module, exports, __metaUrl) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ContextDesk = void 0;
@@ -15709,6 +17369,9 @@ const mcp_account_1 = require("./mcp-account");
 const backend_1 = require("./backend");
 const lite_client_1 = require("./lite-client");
 const attachments_1 = require("./attachments");
+const client_version_1 = require("./client-version");
+const storage_migration_1 = require("./storage-migration");
+const sync_coordinator_1 = require("./sync-coordinator");
 const node_os_1 = require("node:os");
 const node_path_1 = require("node:path");
 const agent_ui_1 = require("./agent-ui");
@@ -15746,6 +17409,9 @@ class ContextDesk {
     options;
     ws = 'disconnected';
     podpostAuthFailed = false;
+    clientVersionPolicy;
+    upgradeRequiredMessage;
+    syncCoordinator;
     localDataReady = false;
     scope = '';
     localEpoch = 0;
@@ -15830,6 +17496,8 @@ class ContextDesk {
                 void this.hidden.select(null);
                 this.stopRooms();
                 this.podpostAuthFailed = false;
+                this.clientVersionPolicy = undefined;
+                this.upgradeRequiredMessage = undefined;
                 this.stopLite();
                 this.presence = { visible: false, thread: '' };
                 this.ws = 'disconnected';
@@ -15877,7 +17545,7 @@ class ContextDesk {
         }).catch(() => orca.log('MCP 启动同步失败'));
     }
     configureLocal(scope) {
-        this.messaging?.statuses.dispose();
+        this.messaging?.dispose();
         this.host?.stop();
         this.scope = scope;
         const epoch = ++this.localEpoch;
@@ -15914,7 +17582,17 @@ class ContextDesk {
             postChat: () => { if (current())
                 this.postChat(); },
             activity: (owner, key, at) => current() ? this.activity(owner, key, at) : Promise.resolve(undefined),
-            log: (message) => orca.log(message)
+            onUpgradeRequired: message => {
+                if (!current())
+                    return;
+                if (this.upgradeRequiredMessage !== message) {
+                    this.upgradeRequiredMessage = message;
+                    orca.panels.post('session.changed', { username: this.session.username ?? '' });
+                }
+            },
+            log: (message) => orca.log(message),
+            ...(options.outboxBaseBackoffMs !== undefined ? { outboxBaseBackoffMs: options.outboxBaseBackoffMs } : {}),
+            ...(options.outboxMaxAttempts !== undefined ? { outboxMaxAttempts: options.outboxMaxAttempts } : {})
         }, this.files);
         this.drafts = new drafts_1.DraftService({
             ready: () => this.ready,
@@ -15958,7 +17636,8 @@ class ContextDesk {
                     await messaging.statuses.publish(owner, h.cardId, h.threadId, status);
             },
             isIncomingCard: (owner, peer, id) => !!messaging.incomingCard(owner, peer, id),
-            onDeliver: (owner, handoff, incomingCard) => tasks.deliverHandoff(owner, handoff, incomingCard),
+            onDeliver: (owner, handoff, incomingCard, deliveryId) => tasks.deliverHandoff(owner, handoff, incomingCard, deliveryId),
+            onDeliveryFailed: (owner, handoff, reason) => tasks.draftFailedHandoff(owner, handoff, reason),
             onTreeChanged: (tree) => {
                 if (!current())
                     return;
@@ -15978,6 +17657,7 @@ class ContextDesk {
             publishStatus: hostCallbacks.onPublishStatus,
             isIncomingCard: hostCallbacks.isIncomingCard,
             deliver: hostCallbacks.onDeliver,
+            deliverFallbackDraft: hostCallbacks.onDeliveryFailed,
             treeChanged: hostCallbacks.onTreeChanged
         });
         this.host = options.createHostAdapter
@@ -16015,12 +17695,13 @@ class ContextDesk {
         }
         if (this.localDataReady)
             return;
+        await (0, storage_migration_1.migrateAccountStorage)(this.scopedStorage, message => this.orca.log(message));
         await Promise.all([this.inbox.load(), this.messaging.init(), this.notices.init()]);
         this.localDataReady = true;
         this.host.start();
     }
     makeLite(url, token, owner) {
-        return new lite_client_1.LiteClient(url, token, this.options.liteFetchImpl, owner);
+        return new lite_client_1.LiteClient(url, token, this.options.liteFetchImpl, owner, this.options.clientVersion);
     }
     async withRooms(work) {
         await this.ready;
@@ -16125,7 +17806,7 @@ class ContextDesk {
             if (roomId)
                 this.orca.panels.post('room.messages.changed', { owner: username, roomId });
         };
-        const rooms = new rooms_1.RoomService(username, client, new rooms_1.RoomStore(this.scopedStorage, username), {
+        const rooms = new rooms_1.RoomService(username, client, new rooms_1.RoomStore(this.scopedStorage, username, line => this.orca.log(line)), {
             current: () => current() && this.roomSession?.rooms === rooms,
             bind: bot => (0, rooms_1.bindLocalBot)(bot, () => this.device.get(), (0, node_os_1.hostname)()), changed,
             log: line => this.orca.log(line)
@@ -16135,10 +17816,18 @@ class ContextDesk {
     }
     stopLite() {
         const stream = this.stream;
+        this.syncCoordinator?.dispose();
+        this.syncCoordinator = undefined;
         this.lite = null;
         this.stream = undefined;
         this.litePrefs = undefined;
         stream?.close();
+    }
+    applyClientVersionPolicy(policy, username) {
+        if (JSON.stringify(this.clientVersionPolicy ?? null) === JSON.stringify(policy ?? null))
+            return;
+        this.clientVersionPolicy = policy;
+        this.orca.panels.post('session.changed', { username });
     }
     connectLite(url, token, username) {
         const client = this.lite = this.makeLite(url, token, username);
@@ -16149,6 +17838,27 @@ class ContextDesk {
         const prefs = this.litePrefs = new hidden_conversations_1.LiteHiddenPreferenceSync(username, hidden, client, current);
         const { rooms, bots } = this.createRooms(client, username, current);
         this.roomSession = { rooms, bots, presence: new rooms_1.RoomPresenceQueries(rooms), enabled: false };
+        const sync = this.syncCoordinator = new sync_coordinator_1.SyncCoordinator({
+            minIntervalMs: this.options.syncThrottleMs,
+            log: line => this.orca.log(line),
+            run: async () => {
+                if (!current() || this.ws !== 'connected')
+                    return;
+                this.refreshRooms();
+                await Promise.allSettled([
+                    client.me().then(me => {
+                        if (current())
+                            this.applyClientVersionPolicy(me.clientVersionPolicy, username);
+                    }).catch(() => { }),
+                    prefs.publish().catch(() => this.orca.log('隐藏偏好将在下次同步时重试')),
+                    messaging.catchUp().catch(() => this.orca.log('Lite 私聊同步待重试')),
+                    messaging.resume().catch(() => this.orca.log('Lite 发件恢复待重试')),
+                    this.tasks.compensate().catch(() => this.orca.log('Lite 待回信任务恢复待重试'))
+                ]);
+                if (current())
+                    messaging.statuses.resume();
+            }
+        });
         this.roomTimer = setInterval(() => {
             if (this.ws !== 'connected')
                 return;
@@ -16164,6 +17874,10 @@ class ContextDesk {
             },
             saveCursor: id => cursorStorage.set('lite.sse-cursor', id),
             onEvent: event => current() ? this.liteEvent(event, client, username) : undefined,
+            onEventError: (event) => {
+                if (current())
+                    sync.trigger(`event_error:${event.event}`);
+            },
             onState: state => {
                 if (!current())
                     return;
@@ -16175,12 +17889,7 @@ class ContextDesk {
                     return;
                 }
                 this.podpostAuthFailed = false;
-                this.refreshRooms();
-                void prefs.publish().catch(() => this.orca.log('隐藏偏好将在下次同步时重试'));
-                void messaging.catchUp().catch(() => this.orca.log('Lite 私聊同步待重试'));
-                void messaging.resume().catch(() => this.orca.log('Lite 发件恢复待重试'));
-                messaging.statuses.resume();
-                void this.tasks.compensate().catch(() => this.orca.log('Lite 待回信任务恢复待重试'));
+                sync.trigger('connected');
             },
             onUnauthorized: () => {
                 if (!current())
@@ -16282,6 +17991,11 @@ class ContextDesk {
     async sessionState(reload = false) {
         await Promise.all([reload ? this.session.restore(true) : this.ready, this.hindsight.ready]);
         const state = this.session.state(this.ws, this.hindsight.status());
+        state.clientVersion = this.options.clientVersion ?? client_version_1.CLIENT_VERSION;
+        if (this.clientVersionPolicy)
+            state.clientVersionPolicy = this.clientVersionPolicy;
+        if (this.upgradeRequiredMessage)
+            state.upgradeRequiredMessage = this.upgradeRequiredMessage;
         if (this.podpostAuthFailed) {
             state.syncError = [state.syncError, 'Podpost 凭据已失效，请重新登录。'].filter(Boolean).join(' ');
         }
@@ -16328,7 +18042,7 @@ class ContextDesk {
         this.localEpoch++;
         this.session.dispose();
         this.mcp.dispose();
-        this.messaging.statuses.dispose();
+        this.messaging.dispose();
         this.host.stop();
         this.hindsight.dispose();
     }
@@ -16375,6 +18089,7 @@ function start(orca, options = {}) {
     orca.panels.handle('chat.markRead', (input) => service.messaging.markThreadRead(input));
     orca.panels.handle('chat.recall', () => service.recall());
     orca.panels.handle('chat.retry', (input) => service.messaging.retry(input.id));
+    orca.panels.handle('chat.discard', (input) => service.messaging.discard(input.id));
     orca.panels.handle('attachment.stage', input => service.messaging.stage(input));
     orca.panels.handle('attachment.read', async (input) => {
         await service.ready;

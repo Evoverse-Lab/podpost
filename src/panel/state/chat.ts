@@ -13,6 +13,7 @@ export class ChatStore {
   private peersLoaded = false
   private historyFailed = false
   private retries = new Set<string>()
+  private draftIds = new Map<string, { payload: string; id: string }>()
 
   readonly attachments: PanelAttachments
   constructor(private readonly core: DeskState) { this.attachments = new PanelAttachments(core) }
@@ -60,6 +61,14 @@ export class ChatStore {
     }, false)
   }
 
+  private textSubmissionId(key: string, text: string): string {
+    const existing = this.draftIds.get(key)
+    if (existing && existing.payload === text) return existing.id
+    const id = crypto.randomUUID()
+    this.draftIds.set(key, { payload: text, id })
+    return id
+  }
+
   async send(to: string): Promise<void> {
     const key = this.core.key(to)
     const raw = this.text(to)
@@ -71,7 +80,12 @@ export class ChatStore {
     })
     try {
       if (selection) await this.attachments.send(this.core.s.username, to, raw.trim(), selection)
-      else await this.core.request('message.send', { to, text: raw.trim() }, 60000)
+      else {
+        const trimmed = raw.trim()
+        const id = this.textSubmissionId(key, trimmed)
+        await this.core.request('message.send', { to, text: trimmed, id }, 60000)
+        this.draftIds.delete(key)
+      }
       if (this.core.s.texts[key] === raw) this.core.update((s) => { s.texts = { ...s.texts, [key]: '' } })
     } catch (error) {
       this.core.update((s) => { s.sendErrors = { ...s.sendErrors, [key]: problem(error) } })
@@ -81,8 +95,8 @@ export class ChatStore {
     }
   }
 
-  sendCard(to: string, card: SharedCard) {
-    return this.core.request<{ memoryId: string | null }>('card.send', { to, card }, 60000)
+  sendCard(to: string, card: SharedCard, id?: string) {
+    return this.core.request<{ memoryId: string | null }>('card.send', { to, card, ...(id ? { id } : {}) }, 60000)
   }
 
   /** Retries storing one failed outgoing message; the same id keeps it idempotent. */

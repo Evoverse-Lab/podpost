@@ -1,7 +1,11 @@
 // A device keeps one last-write-wins register per touched conversation, including
 // explicit unhide operations so a delayed hide cannot resurrect an old preference.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { putCriticalJson } from './bounded-storage'
 import { codedError } from './util'
+
+const HIDDEN_BUDGET = 32 * 1024
+const HIDDEN_LIMIT = 500
 
 type Action = 'hide' | 'unhide'
 type Operation = { action: Action | 'message'; at: number }
@@ -27,6 +31,27 @@ function entriesOf(raw: unknown, legacy = false): Record<string, Entry> {
     if (legacy || value.hidden === hidden) entries[key] = { action: value.action, at: value.at, hidden }
   }
   return entries
+}
+
+function pruneHiddenEntries(entries: Record<string, Entry>, limit = HIDDEN_LIMIT): Record<string, Entry> {
+  const list = Object.entries(entries)
+  if (list.length <= limit) return entries
+  // Prefer keeping active hides, then newest tombstones.
+  const active = list.filter(([, entry]) => entry.hidden).sort((a, b) => b[1].at - a[1].at)
+  const tombstones = list.filter(([, entry]) => !entry.hidden).sort((a, b) => b[1].at - a[1].at)
+  return Object.fromEntries([...active, ...tombstones].slice(0, limit))
+}
+
+function shrinkHiddenEntries(entries: Record<string, Entry>): Record<string, Entry> | null {
+  const tombstones = Object.entries(entries).filter(([, entry]) => !entry.hidden)
+  if (tombstones.length > 0) {
+    tombstones.sort((a, b) => b[1].at - a[1].at)
+    const active = Object.entries(entries).filter(([, entry]) => entry.hidden)
+    return Object.fromEntries([...active, ...tombstones.slice(0, Math.floor(tombstones.length / 2))])
+  }
+  const all = Object.entries(entries).sort((a, b) => b[1].at - a[1].at)
+  if (all.length <= 1) return null
+  return Object.fromEntries(all.slice(0, Math.floor(all.length / 2)))
 }
 
 function newer(entry: Operation, before?: Entry) {
@@ -63,9 +88,16 @@ export class HiddenConversations {
 
   private async load(account: Account) {
     if (!account.entries) {
-      account.entries = entriesOf(await this.storage.get(account.storageKey), true)
+      account.entries = pruneHiddenEntries(entriesOf(await this.storage.get(account.storageKey), true))
     }
     return account.entries
+  }
+
+  private save(key: string, entries: Record<string, Entry>): Promise<Record<string, Entry>> {
+    return putCriticalJson(this.storage, key, pruneHiddenEntries(entries), {
+      maxBytes: HIDDEN_BUDGET,
+      prune: shrinkHiddenEntries
+    })
   }
 
   select(owner: string | null) {
@@ -96,8 +128,7 @@ export class HiddenConversations {
     if (action === 'hide' && (account.latest.get(key) ?? 0) > at && !local) return
     if (account !== this.account) return
     const next = { ...entries, [key]: { action, at, hidden: action === 'hide' } }
-    await this.storage.set(account.storageKey, next)
-    account.entries = next
+    account.entries = await this.save(account.storageKey, next)
     if (account !== this.account) return
     try {
       if (action === 'hide') await this.deps.read(account.owner, key, at, local)
@@ -132,8 +163,7 @@ export class HiddenConversations {
         if (entry !== incoming) restored = true
       }
       if (!changed.length || account !== this.account) return
-      await this.storage.set(account.storageKey, next)
-      account.entries = next
+      account.entries = await this.save(account.storageKey, next)
       if (account !== this.account) return
       this.deps.changed(this.snapshot())
       if (restored) this.deps.persist?.(account.owner)

@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Podpost — self-hosted context cards, rooms, and 12-tool MCP collaboration plugin for Claude Code.",
-    "version": "0.5.0"
+    "version": "0.5.1"
   },
   "plugins": [
     {
       "name": "podpost",
       "source": "./",
       "description": "Self-hosted agentic collaboration for engineering teams — structured context cards, rooms, one-click handoff, and 12 built-in MCP tools.",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "license": "MIT",
       "category": "productivity",
       "keywords": [

@@ -5,10 +5,13 @@ import { McpAccount } from './mcp-account'
 import { accountScope, accountStorage, backendCapabilities, DeviceIdentity, normalizeEndpoint } from './backend'
 import { LiteClient, type FetchLike as LiteFetch, type SseEvent, type ServerStream } from './lite-client'
 import { Attachments } from './attachments'
+import { CLIENT_VERSION } from './client-version'
+import { migrateAccountStorage } from './storage-migration'
+import { SyncCoordinator } from './sync-coordinator'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AgentSetupInfo, BackendConfig, BotAutoTriggerSettings, BotTriggerPage, OrcaTree, PublicTarget, SessionLoginInput, SessionRegisterInput, SessionTestInput, SharedCard, WsState } from './protocol'
+import type { AgentSetupInfo, BackendConfig, BotAutoTriggerSettings, BotTriggerPage, ClientVersionPolicy, OrcaTree, PublicTarget, SessionLoginInput, SessionRegisterInput, SessionTestInput, SharedCard, WsState } from './protocol'
 import { agentSetup } from './agent-ui'
 import { OrcaBridge, OrcaCli, resolveOrcaCli, type SpawnLike } from './orca-bridge'
 import { OrcaAgents } from './orca-agents'
@@ -59,6 +62,13 @@ export type WorkerOptions = {
   createHostAdapter?: (callbacks: HostAdapterCallbacks, storage: OrcaWorkerApi['storage']) => HostAdapter
   /** Always sync credentials to `~/.podpost/plugin-account/account.json` on login (used by standalone daemon). */
   syncPluginAccount?: boolean
+  /** Test seam: override SyncCoordinator minimum interval (default 2000ms). */
+  syncThrottleMs?: number
+  /** Test seam: override Outbox backoff base (default 2000ms) and max attempts (default 5). */
+  outboxBaseBackoffMs?: number
+  outboxMaxAttempts?: number
+  /** Test seam: override client version header (defaults to manifest version). */
+  clientVersion?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -67,6 +77,9 @@ export type WorkerOptions = {
 export class ContextDesk {
   ws: WsState = 'disconnected'
   private podpostAuthFailed = false
+  private clientVersionPolicy?: ClientVersionPolicy
+  private upgradeRequiredMessage?: string
+  private syncCoordinator?: SyncCoordinator
   private localDataReady = false
   private scope = ''
   private localEpoch = 0
@@ -151,6 +164,8 @@ export class ContextDesk {
         void this.hidden.select(null)
         this.stopRooms()
         this.podpostAuthFailed = false
+        this.clientVersionPolicy = undefined
+        this.upgradeRequiredMessage = undefined
         this.stopLite()
         this.presence = { visible: false, thread: '' }
         this.ws = 'disconnected'
@@ -198,7 +213,7 @@ export class ContextDesk {
   }
 
   private configureLocal(scope: string) {
-    this.messaging?.statuses.dispose()
+    this.messaging?.dispose()
     this.host?.stop()
     this.scope = scope
     const epoch = ++this.localEpoch
@@ -231,7 +246,16 @@ export class ContextDesk {
       statusBar: () => this.notices.statusBar(),
       postChat: () => { if (current()) this.postChat() },
       activity: (owner, key, at) => current() ? this.activity(owner, key, at) : Promise.resolve(undefined),
-      log: (message) => orca.log(message)
+      onUpgradeRequired: message => {
+        if (!current()) return
+        if (this.upgradeRequiredMessage !== message) {
+          this.upgradeRequiredMessage = message
+          orca.panels.post('session.changed', { username: this.session.username ?? '' })
+        }
+      },
+      log: (message) => orca.log(message),
+      ...(options.outboxBaseBackoffMs !== undefined ? { outboxBaseBackoffMs: options.outboxBaseBackoffMs } : {}),
+      ...(options.outboxMaxAttempts !== undefined ? { outboxMaxAttempts: options.outboxMaxAttempts } : {})
     }, this.files)
     this.drafts = new DraftService({
       ready: () => this.ready,
@@ -271,7 +295,8 @@ export class ContextDesk {
         } else await messaging.statuses.publish(owner, h.cardId, h.threadId, status)
       },
       isIncomingCard: (owner, peer, id) => !!messaging.incomingCard(owner, peer, id),
-      onDeliver: (owner, handoff, incomingCard) => tasks.deliverHandoff(owner, handoff, incomingCard),
+      onDeliver: (owner, handoff, incomingCard, deliveryId) => tasks.deliverHandoff(owner, handoff, incomingCard, deliveryId),
+      onDeliveryFailed: (owner, handoff, reason) => tasks.draftFailedHandoff(owner, handoff, reason),
       onTreeChanged: (tree) => {
         if (!current()) return
         orca.panels.post('orca.tree.changed', tree)
@@ -289,6 +314,7 @@ export class ContextDesk {
       publishStatus: hostCallbacks.onPublishStatus,
       isIncomingCard: hostCallbacks.isIncomingCard,
       deliver: hostCallbacks.onDeliver!,
+      deliverFallbackDraft: hostCallbacks.onDeliveryFailed,
       treeChanged: hostCallbacks.onTreeChanged
     })
     this.host = options.createHostAdapter
@@ -322,13 +348,14 @@ export class ContextDesk {
       this.configureLocal(scope)
     }
     if (this.localDataReady) return
+    await migrateAccountStorage(this.scopedStorage, message => this.orca.log(message))
     await Promise.all([this.inbox.load(), this.messaging.init(), this.notices.init()])
     this.localDataReady = true
     this.host.start()
   }
 
   private makeLite(url: string, token: string | null, owner?: string) {
-    return new LiteClient(url, token, this.options.liteFetchImpl, owner)
+    return new LiteClient(url, token, this.options.liteFetchImpl, owner, this.options.clientVersion)
   }
 
   async withRooms<T>(work: (session: NonNullable<ContextDesk['roomSession']>) => Promise<T>): Promise<T> {
@@ -428,7 +455,7 @@ export class ContextDesk {
       this.orca.panels.post('rooms.changed', { owner: username })
       if (roomId) this.orca.panels.post('room.messages.changed', { owner: username, roomId })
     }
-    const rooms = new RoomService(username, client, new RoomStore(this.scopedStorage, username), {
+    const rooms = new RoomService(username, client, new RoomStore(this.scopedStorage, username, line => this.orca.log(line)), {
       current: (): boolean => current() && this.roomSession?.rooms === rooms,
       bind: bot => bindLocalBot(bot, () => this.device.get(), hostname()), changed,
       log: line => this.orca.log(line)
@@ -440,10 +467,18 @@ export class ContextDesk {
 
   private stopLite() {
     const stream = this.stream
+    this.syncCoordinator?.dispose()
+    this.syncCoordinator = undefined
     this.lite = null
     this.stream = undefined
     this.litePrefs = undefined
     stream?.close()
+  }
+
+  private applyClientVersionPolicy(policy: ClientVersionPolicy | undefined, username: string) {
+    if (JSON.stringify(this.clientVersionPolicy ?? null) === JSON.stringify(policy ?? null)) return
+    this.clientVersionPolicy = policy
+    this.orca.panels.post('session.changed', { username })
   }
 
   private connectLite(url: string, token: string, username: string) {
@@ -455,6 +490,24 @@ export class ContextDesk {
     const prefs = this.litePrefs = new LiteHiddenPreferenceSync(username, hidden, client, current)
     const { rooms, bots } = this.createRooms(client, username, current)
     this.roomSession = { rooms, bots, presence: new RoomPresenceQueries(rooms), enabled: false }
+    const sync = this.syncCoordinator = new SyncCoordinator({
+      minIntervalMs: this.options.syncThrottleMs,
+      log: line => this.orca.log(line),
+      run: async () => {
+        if (!current() || this.ws !== 'connected') return
+        this.refreshRooms()
+        await Promise.allSettled([
+          client.me().then(me => {
+            if (current()) this.applyClientVersionPolicy(me.clientVersionPolicy, username)
+          }).catch(() => {}),
+          prefs.publish().catch(() => this.orca.log('隐藏偏好将在下次同步时重试')),
+          messaging.catchUp().catch(() => this.orca.log('Lite 私聊同步待重试')),
+          messaging.resume().catch(() => this.orca.log('Lite 发件恢复待重试')),
+          this.tasks.compensate().catch(() => this.orca.log('Lite 待回信任务恢复待重试'))
+        ])
+        if (current()) messaging.statuses.resume()
+      }
+    })
     this.roomTimer = setInterval(() => {
       if (this.ws !== 'connected') return
       this.reportBots()
@@ -469,6 +522,9 @@ export class ContextDesk {
       },
       saveCursor: id => cursorStorage.set('lite.sse-cursor', id),
       onEvent: event => current() ? this.liteEvent(event, client, username) : undefined,
+      onEventError: (event) => {
+        if (current()) sync.trigger(`event_error:${event.event}`)
+      },
       onState: state => {
         if (!current()) return
         this.ws = state
@@ -478,12 +534,7 @@ export class ContextDesk {
           return
         }
         this.podpostAuthFailed = false
-        this.refreshRooms()
-        void prefs.publish().catch(() => this.orca.log('隐藏偏好将在下次同步时重试'))
-        void messaging.catchUp().catch(() => this.orca.log('Lite 私聊同步待重试'))
-        void messaging.resume().catch(() => this.orca.log('Lite 发件恢复待重试'))
-        messaging.statuses.resume()
-        void this.tasks.compensate().catch(() => this.orca.log('Lite 待回信任务恢复待重试'))
+        sync.trigger('connected')
       },
       onUnauthorized: () => {
         if (!current()) return
@@ -574,6 +625,9 @@ export class ContextDesk {
   async sessionState(reload = false) {
     await Promise.all([reload ? this.session.restore(true) : this.ready, this.hindsight.ready])
     const state = this.session.state(this.ws, this.hindsight.status())
+    state.clientVersion = this.options.clientVersion ?? CLIENT_VERSION
+    if (this.clientVersionPolicy) state.clientVersionPolicy = this.clientVersionPolicy
+    if (this.upgradeRequiredMessage) state.upgradeRequiredMessage = this.upgradeRequiredMessage
     if (this.podpostAuthFailed) {
       state.syncError = [state.syncError, 'Podpost 凭据已失效，请重新登录。'].filter(Boolean).join(' ')
     }
@@ -620,7 +674,7 @@ export class ContextDesk {
     this.localEpoch++
     this.session.dispose()
     this.mcp.dispose()
-    this.messaging.statuses.dispose()
+    this.messaging.dispose()
     this.host.stop()
     this.hindsight.dispose()
   }
@@ -669,6 +723,7 @@ export function start(orca: OrcaWorkerApi, options: WorkerOptions = {}): Context
   orca.panels.handle('chat.markRead', (input) => service.messaging.markThreadRead(input))
   orca.panels.handle('chat.recall', () => service.recall())
   orca.panels.handle('chat.retry', (input) => service.messaging.retry(input.id))
+  orca.panels.handle('chat.discard', (input) => service.messaging.discard(input.id))
   orca.panels.handle('attachment.stage', input => service.messaging.stage(input))
   orca.panels.handle('attachment.read', async input => {
     await service.ready

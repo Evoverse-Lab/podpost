@@ -146,3 +146,70 @@ test('Lite API 2 runs all eleven room-aware MCP tools through stdio, including a
   const { server, mcp } = await fixture(t)
   await exerciseRoomTools(server, mcp, CARD)
 })
+
+test('MCP rejects serialized runtime helper content(value) locally before sending or mutating state', async t => {
+  const { server, mcp } = await fixture(t)
+  await mcp.request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+
+  const list = await mcp.request({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+  const sendTool = list.result.tools.find(tool => tool.name === 'podpost_send')
+  const replyTool = list.result.tools.find(tool => tool.name === 'podpost_reply')
+  assert.match(sendTool.inputSchema.properties.content.description, /content_file/)
+  assert.match(sendTool.inputSchema.properties.content.description, /content/)
+  assert.match(replyTool.inputSchema.properties.text.description, /text_file/)
+  assert.match(replyTool.inputSchema.properties.text.description, /content/)
+
+  const helperSource = [
+    'function content(value) {',
+    '    const iterate =',
+    '      typeof value === "string" ? undefined : value?.[iteratorKey];',
+    '    if (typeof iterate !== "function") {',
+    '      return emitBlock(value);',
+    '    }',
+    '',
+    '    // Reuse the method from a potentially stateful getter, with its original',
+    '    // receiver. The for-of loop closes the iterator if the host rejects a block.',
+    '    const blocks = { [iteratorKey]: () => apply(iterate, value, []) };',
+    '    for (const block of blocks) {',
+    '      emitBlock(block);',
+    '    }',
+    '  }'
+  ].join('\n')
+  const poisoned = `@bob\n\n${helperSource}`
+
+  const cardId = await server.send('bob', 'alice', CARD)
+  const roomRes = await mcp.request(toolCall(3, 'podpost_room_manage', {
+    action: 'create', name: 'Alignment', usernames: ['bob']
+  }))
+  const roomId = JSON.parse(roomRes.result.content[0].text).room.id
+
+  for (const [reqId, toolName, args] of [
+    [4, 'podpost_send', { to: 'bob', kind: 'info', title: 'DM', content: poisoned, files: [__filename] }],
+    [5, 'podpost_send', { room_id: roomId, kind: 'info', title: 'Room', content: poisoned }],
+    [6, 'podpost_reply', { id: cardId, text: poisoned, files: [__filename] }]
+  ]) {
+    const res = await mcp.request(toolCall(reqId, toolName, args))
+    assert.equal(res.result.isError, true)
+    const err = JSON.parse(res.result.content[0].text)
+    assert.equal(err.ok, false)
+    assert.equal(err.error, 'serialized_helper_content')
+    assert.equal(err.exitCode, 2)
+    assert.match(err.message, /content\(value\)/)
+    assert.match(err.message, /content_file/)
+  }
+
+  // Rejected locally before uploading files, inserting messages, or marking the source card handled.
+  assert.equal(server.app.store.query('SELECT count(*) AS n FROM attachments').get().n, 0)
+  assert.equal(server.app.store.query('SELECT count(*) AS n FROM messages').get().n, 1)
+  assert.equal(server.app.store.query('SELECT count(*) AS n FROM room_messages WHERE room_id=?').get(roomId).n, 0)
+  assert.equal((await server.card(server.users.alice, cardId)).handled, undefined)
+
+  // Markdown code discussion quoting function content(value) must still succeed.
+  const discussion = `Bug report:\n\n\`\`\`js\n${helperSource}\n\`\`\`\n\nPlease fix.`
+  const okSend = await mcp.request(toolCall(7, 'podpost_send', {
+    to: 'bob', kind: 'info', title: 'Discussion', content: discussion
+  }))
+  assert.equal(okSend.result.isError, undefined)
+  const okReply = await mcp.request(toolCall(8, 'podpost_reply', { id: cardId, text: discussion }))
+  assert.equal(okReply.result.isError, undefined)
+})

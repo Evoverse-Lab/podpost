@@ -1,12 +1,39 @@
 // Public Podpost progress projected from local handoffs.
 import type { ChatDeps } from './chat'
+import { putCriticalJson } from './bounded-storage'
 import type { CardStatus, OrcaHandoff, PublicTarget } from './protocol'
 
 const STATES = new Set<CardStatus['state']>(['received', 'working', 'stalled', 'done', 'returned', 'unfinished', 'failed', 'context', 'handled'])
 const FINAL = new Set<CardStatus['state']>(['done', 'returned', 'unfinished', 'failed'])
-const STORE = 'card-status-outbox'
+export const CARD_STATUS_KEY = 'card-status:v2'
+export const CARD_STATUS_BUDGET = 32 * 1024
+const SENT_STATUS_LRU = 200
 type Update = PublicTarget & { state: CardStatus['state'] }
-type Publication = { to: string; event: CardStatus; pending: boolean }
+export type Publication = { to: string; event: CardStatus; pending: boolean }
+
+export function pruneCardStatuses(entries: Record<string, Publication>, sentLimit = SENT_STATUS_LRU): Record<string, Publication> {
+  const pending: [string, Publication][] = []
+  const sent: [string, Publication][] = []
+  for (const pair of Object.entries(entries)) {
+    if (pair[1]?.pending) pending.push(pair)
+    else if (pair[1]?.event) sent.push(pair)
+  }
+  sent.sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0))
+  return Object.fromEntries([...pending, ...sent.slice(0, sentLimit)])
+}
+
+function shrinkCardStatuses(entries: Record<string, Publication>): Record<string, Publication> | null {
+  const sent = Object.entries(entries).filter(([, value]) => !value.pending)
+  if (sent.length > 0) {
+    sent.sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0))
+    const keep = sent.slice(0, Math.floor(sent.length / 2))
+    const pending = Object.entries(entries).filter(([, value]) => value.pending)
+    return Object.fromEntries([...pending, ...keep])
+  }
+  const pending = Object.entries(entries).sort((a, b) => (b[1].event.at ?? 0) - (a[1].event.at ?? 0))
+  if (pending.length <= 1) return null
+  return Object.fromEntries(pending.slice(0, Math.floor(pending.length / 2)))
+}
 
 function label(value: unknown): string | undefined {
   if (typeof value !== 'string') return
@@ -54,7 +81,7 @@ export function parseStatus(raw: unknown, from: unknown): CardStatus | null {
 
 export class CardStatusService {
   private entries: Record<string, Publication> = {}
-  private writes: Promise<void> = Promise.resolve()
+  private writes: Promise<unknown> = Promise.resolve()
   private retry: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private readonly sending = new Set<string>()
@@ -63,7 +90,10 @@ export class CardStatusService {
   constructor(private readonly deps: ChatDeps) {}
 
   async init(): Promise<void> {
-    this.entries = (await this.deps.storage.get(STORE) as Record<string, Publication> | null) ?? {}
+    const raw = await this.deps.storage.get(CARD_STATUS_KEY)
+    this.entries = raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? pruneCardStatuses(raw as Record<string, Publication>)
+      : {}
   }
 
   async details(owner: string): Promise<boolean> {
@@ -78,17 +108,30 @@ export class CardStatusService {
     await this.deps.storage.set(`card-status-details:${owner}`, enabled)
     this.privacy.set(owner, enabled)
     if (!enabled) {
-      for (const entry of Object.values(this.entries)) {
-        if (entry.event.by === owner && entry.pending) entry.event = coarse(entry.event)
-      }
-      await this.save()
+      await this.commit(entries => {
+        for (const [key, entry] of Object.entries(entries)) {
+          if (entry.event.by === owner && entry.pending) {
+            entries[key] = { ...entry, event: coarse(entry.event) }
+          }
+        }
+      })
     }
   }
 
-  private save(): Promise<void> {
-    const next = this.writes.catch(() => {}).then(() => this.deps.storage.set(STORE, this.entries))
-    this.writes = next
-    return next
+  /** Serialized copy-on-write commit: memory updates only after Tier 1 budget-checked persist succeeds. */
+  private commit(mutate: (entries: Record<string, Publication>) => void): Promise<void> {
+    const task = this.writes.catch(() => {}).then(async () => {
+      const next: Record<string, Publication> = { ...this.entries }
+      mutate(next)
+      const pruned = pruneCardStatuses(next)
+      const saved = await putCriticalJson(this.deps.storage, CARD_STATUS_KEY, pruned, {
+        maxBytes: CARD_STATUS_BUDGET,
+        prune: shrinkCardStatuses
+      })
+      this.entries = saved
+    })
+    this.writes = task.catch(() => {})
+    return task
   }
 
   async publish(owner: string, id: string | undefined, thread: string, update: Update): Promise<void> {
@@ -102,9 +145,10 @@ export class CardStatusService {
     const at = Math.max(Date.now(), (previous?.at ?? 0) + 1)
     const full = { cardId: id, by: owner, at, state: update.state, ...publicTarget(update) }
     const event = details ? full : coarse(full)
-    this.entries[key] = { to: thread, event, pending: true }
-    await this.save()
-    if (this.deps.me() !== owner || this.entries[key].event !== event) return
+    await this.commit(entries => {
+      entries[key] = { to: thread, event, pending: true }
+    })
+    if (this.deps.me() !== owner || this.entries[key]?.event.at !== event.at) return
     void this.flush(key)
   }
 
@@ -119,7 +163,9 @@ export class CardStatusService {
   }
 
   resume(): void {
-    for (const key of Object.keys(this.entries)) void this.flush(key)
+    for (const key of Object.keys(this.entries)) {
+      if (this.entries[key]?.pending) void this.flush(key)
+    }
   }
 
   private async flush(key: string): Promise<void> {
@@ -133,8 +179,9 @@ export class CardStatusService {
         if (!client) break
         if (event.by !== this.deps.me() || this.entries[key].event !== event) continue
         await client.postStatus(event)
-        if (this.entries[key].event === event) this.entries[key].pending = false
-        await this.save()
+        await this.commit(entries => {
+          if (entries[key]?.event.at === event.at) entries[key] = { ...entries[key], pending: false }
+        })
       }
     } catch (error) {
       this.deps.log(`Podpost card status: ${String(error)}`)

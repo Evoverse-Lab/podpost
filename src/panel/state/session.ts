@@ -70,6 +70,12 @@ export class SessionStore {
     })
   }
 
+  dismissUpgrade(version: string): void {
+    this.core.update((s) => {
+      s.upgradeDismissedVersion = version
+    })
+  }
+
   private resetAccount(): void {
     this.core.rooms.reset()
     this.core.conversations.reset()
@@ -160,6 +166,9 @@ export class SessionStore {
         s.tokenError = session.tokenError ?? ''
         s.ws = session.ws
         s.tokenStore = session.tokenStore ?? 'keyring'
+        s.clientVersion = session.clientVersion ?? s.clientVersion
+        s.clientVersionPolicy = session.clientVersionPolicy ?? null
+        s.upgradeRequiredMessage = session.upgradeRequiredMessage ?? ''
         if (!changedAccount) {
           if (options?.refreshKnowledge || changedHindsight || (hadKnowledge && !this.supports('knowledge'))) this.core.kb.invalidateBanks()
           if (options?.refreshKnowledge || changedHindsight || (hadArchives && !this.canArchive)) this.core.rooms.archives.clear()

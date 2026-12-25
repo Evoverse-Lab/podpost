@@ -59,6 +59,11 @@ class Store extends EventEmitter {
         owner TEXT NOT NULL REFERENCES users(name), upload_id TEXT NOT NULL, n INTEGER NOT NULL,
         bytes BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(owner, upload_id, n)
       );
+      CREATE TABLE IF NOT EXISTS client_upgrade_notices (
+        owner TEXT PRIMARY KEY REFERENCES users(name),
+        notified_at INTEGER NOT NULL,
+        target_version TEXT NOT NULL
+      );
     `)
     this.write(() => {
       this.db.exec(roomSchema)

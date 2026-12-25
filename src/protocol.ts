@@ -43,6 +43,14 @@ export type SessionBackendState = (BackendConfig | { backend: null; serverUrl?: 
   capabilities: BackendCapabilities
 }
 
+/** Server-advertised client version guidance for upgrade banners and minimum version enforcement. */
+export type ClientVersionPolicy = {
+  minVersion?: string
+  recommendedVersion?: string
+  upgradeMessage?: string
+  downloadUrl?: string
+}
+
 export type SessionState = SessionBackendState & {
   username: string | null
   /** Null means the host has not allowed a conclusive Podpost credential read yet. */
@@ -53,6 +61,12 @@ export type SessionState = SessionBackendState & {
   syncError?: string
   tokenStore: 'keyring' | 'plaintext'
   hindsight: HindsightStatus
+  /** Installed client version (e.g. '0.5.1'). */
+  clientVersion?: string
+  /** Optional server-provided upgrade guidance. */
+  clientVersionPolicy?: ClientVersionPolicy
+  /** Non-empty when a 426 upgrade_required error was observed on a send/request. */
+  upgradeRequiredMessage?: string
 }
 
 export const CREDENTIALS_MISSING = '登录凭据已失效，请重新填写'
@@ -688,6 +702,8 @@ declare module 'orca' {
     'chat.markRead': { input: { threadId: string; upTo?: string }; output: { ok: true } }
     /** Pulls missed Podpost messages into the threads. */
     'chat.recall': { output: { added: number } }
+    /** Explicitly discards a failed outgoing message from the durable outbox. */
+    'chat.discard': { input: { id: string }; output: { ok: true } }
     /** Retries storing one failed outgoing message; the same id keeps it idempotent. */
     'chat.retry': { input: { id: string }; output: { ok: true } }
     /** Stages a local attachment part for a later Podpost send. */
@@ -701,7 +717,7 @@ declare module 'orca' {
     'card.setStatusSettings': { input: { details: boolean }; output: { ok: true } }
     'card.markHandled': { input: { id: string; handled: boolean }; output: { ok: true } }
     'card.archive': { input: { id: string; bank: string }; output: { ok: true } }
-    'card.send': { input: { to: string; card: SharedCard }; output: { ok: true; notified: boolean; memoryId: string | null } }
+    'card.send': { input: { to: string; card: SharedCard; id?: string }; output: { ok: true; notified: boolean; memoryId: string | null } }
     'work.list': { output: Work }
     'draft.save': { input: { id: string; version: number; card: SharedCard }; output: ReviewDraft }
     /** Sends the draft's card to its colleague and clears it from 待审批. A failed send keeps it. */

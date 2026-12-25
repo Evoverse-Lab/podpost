@@ -1,7 +1,8 @@
 // A room service is bound to the authenticated client for one login.
-import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { Attachments } from './attachments'
 import type { AttachmentSpec } from './attachment-types'
+import { CACHE_KEY_BUDGET, compactCardForCache, putBestEffortCache, truncateUtf8 } from './bounded-storage'
 import type { LiteClient } from './lite-client'
 import type {
   Room, RoomBotInput, RoomCardInput, RoomCreateInput, RoomListPage, RoomListQuery,
@@ -10,7 +11,7 @@ import type {
 import { codedError } from './util'
 
 const CARD_META_VERSION = 1
-type Cache = { room: Room; through: number; messages: RoomMessage[]; cardMetaVersion?: number }
+export type RoomCache = { room: Room; through: number; messages: RoomMessage[]; cardMetaVersion?: number }
 type RoomHint = Room & { has_cards?: boolean; last_card_title?: string | null; openTodoCount?: number; lastMessageType?: string }
 type Storage = OrcaWorkerApi['storage']
 type Fields = Record<string, unknown>
@@ -22,17 +23,50 @@ function cardFields(room: RoomHint): RoomHint {
     ...(hasCards !== false && typeof title === 'string' && title && { lastCardTitle: title }) }
 }
 
+/** Evicts oldest messages first; compacts a single oversized card/text into a cache stub. */
+export function evictRoomCache(cache: RoomCache): RoomCache | null {
+  const { messages } = cache
+  if (!messages.length) return null
+  if (messages.length > 1) {
+    const drop = messages.length > 20 ? Math.max(1, Math.floor(messages.length * 0.2)) : 1
+    return { ...cache, messages: messages.slice(drop) }
+  }
+  const only = messages[0]!
+  if (only.type === 'card' && Buffer.byteLength(only.card.content, 'utf8') > 4096) {
+    return { ...cache, messages: [{ ...only, card: compactCardForCache(only.card, 4096) }] }
+  }
+  if (only.type !== 'card' && Buffer.byteLength(only.text, 'utf8') > 4096) {
+    return { ...cache, messages: [{ ...only, text: truncateUtf8(only.text, 4096, '… [本地缓存已截断]') }] }
+  }
+  return { ...cache, messages: [] }
+}
+
 export class RoomStore {
   private readonly prefix: string
-  constructor(private readonly storage: Storage, owner: string) { this.prefix = 'rooms-cache:' + encodeURIComponent(owner) + ':' }
+  constructor(private readonly storage: Storage, owner: string, private readonly log?: (message: string) => void) {
+    this.prefix = 'rooms-cache:' + encodeURIComponent(owner) + ':'
+  }
   async ids(): Promise<string[]> {
     return (await this.storage.keys()).filter(key => key.startsWith(this.prefix)).map(key => key.slice(this.prefix.length))
   }
-  async get(id: string) {
-    return await this.storage.get(this.prefix + id) as Cache | null
+  async get(id: string): Promise<RoomCache | null> {
+    try {
+      const raw = await this.storage.get(this.prefix + id)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const candidate = raw as unknown as RoomCache
+      if (!candidate.room?.id || !Array.isArray(candidate.messages)) return null
+      return candidate
+    } catch {
+      return null
+    }
   }
-  async put(cache: Cache) {
-    await this.storage.set(this.prefix + cache.room.id, cache as unknown as JsonValue)
+  /** Tier 2 best-effort room hot cache (<= 160 KiB); never throws into RoomService or SSE. */
+  async put(cache: RoomCache) {
+    await putBestEffortCache(this.storage, this.prefix + cache.room.id, cache, {
+      maxBytes: CACHE_KEY_BUDGET,
+      evict: evictRoomCache,
+      log: this.log
+    })
   }
   async remove(id: string) { await this.storage.delete(this.prefix + id) }
 }
@@ -81,7 +115,7 @@ export class RoomService {
     }
   }
 
-  private withCardHint(room: RoomHint, cached: Cache | null): Room {
+  private withCardHint(room: RoomHint, cached: RoomCache | null): Room {
     if (room.hasCards === false) {
       this.recentCards.delete(room.id)
       return room
@@ -181,9 +215,7 @@ export class RoomService {
             const before = recent.at(-1)?.seq === through ? recent[0].seq : through + 1
             await this.backfillCard(room.id, before)
           }
-          // Each IPC result fits by itself. Keep the combined room + page below the storage wire limit.
           const storedRoom = { hasCards: false, ...this.withCardHint(room, previous) }
-          while (recent.length && new TextEncoder().encode(JSON.stringify([storedRoom, recent])).length > 950_000) recent.shift()
           this.check()
           await this.store.put({ room: storedRoom, through, messages: recent, cardMetaVersion: CARD_META_VERSION })
           this.deps.changed(room.id)

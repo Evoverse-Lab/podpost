@@ -24,7 +24,7 @@ import {
 
 const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024 // 4 MiB (supports chunked 30MB attachment staging)
 const SSE_HEARTBEAT_MS = 25_000
-const PODPOST_VERSION = '0.5.0'
+const PODPOST_VERSION = '0.5.1'
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#123A4D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8 H18 A3 3 0 0 1 21 11 V15 A3 3 0 0 1 18 18 H11 L7 21 V18 H6 A3 3 0 0 1 3 15 V11 A3 3 0 0 1 6 8"/><circle cx="8.5" cy="13" r="0.6" fill="#123A4D"/><circle cx="12" cy="13" r="0.6" fill="#123A4D"/><circle cx="15.5" cy="13" r="0.6" fill="#123A4D"/><path d="M9 8 C10.5 6.8 11.6 5 12 2.8 C13 4.6 14.2 6.6 15.5 8"/></svg>`
 

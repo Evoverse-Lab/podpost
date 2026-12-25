@@ -709,10 +709,11 @@ test('bot: a reply in the Run mailbox on the handoff thread is the result', asyn
 })
 
 test('a failed delivery is retried on the next pass', async () => {
+  let now = 1_700_000_000_000
   const t = bridgeWith([
     on(is('orchestration', 'send'), { messageId: 'msg_1' }),
     on(is('orchestration', 'check'), { messages: [{ id: 'r', type: 'status', thread_id: 'msg_1', body: '好' }] })
-  ])
+  ], { now: () => now })
   let attempts = 0
   ;(t.bridge as unknown as { deps: { deliver: () => Promise<void> } }).deps.deliver = async () => {
     attempts++
@@ -720,7 +721,9 @@ test('a failed delivery is retried on the next pass', async () => {
   }
   await t.bridge.handoffBot({ bot: 'b', host: { kind: 'local' }, threadId: 'alice', card: CARD })
   await t.bridge.poll()
+  now += 25_000
   await t.bridge.poll()
+  now += 25_000
   await t.bridge.poll()
   assert.equal(attempts, 2)
 })

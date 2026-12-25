@@ -14,7 +14,7 @@ const { PART } = require('../attachments')
 
 class Instance {
   async start() {
-    this.app = new Podpost(new Store(this.dir))
+    this.app = new Podpost(new Store(this.dir), { rateLimit: { disabled: true } })
     this.server = this.app.server
     this.server.listen(0, '127.0.0.1')
     await once(this.server, 'listening')
@@ -726,4 +726,88 @@ test('API2 ordered attachment signature, binding scope, retention and explicit d
   await f.ok(path, f.alice, undefined, 'DELETE')
   const response = await f.raw('/attachments/' + a.id, f.alice)
   assert.ok([403, 404].includes(response.status))
+})
+
+test('rejects serialized runtime helper content(value) across DM, rooms and threads without blocking code discussions', async t => {
+  const f = await fixture(t, 'alice', 'bob')
+  const helperSource = [
+    'function content(value) {',
+    '    const iterate =',
+    '      typeof value === "string" ? undefined : value?.[iteratorKey];',
+    '    if (typeof iterate !== "function") {',
+    '      return emitBlock(value);',
+    '    }',
+    '',
+    '    // Reuse the method from a potentially stateful getter, with its original',
+    '    // receiver. The for-of loop closes the iterator if the host rejects a block.',
+    '    const blocks = { [iteratorKey]: () => apply(iterate, value, []) };',
+    '    for (const block of blocks) {',
+    '      emitBlock(block);',
+    '    }',
+    '  }'
+  ].join('\n')
+  const mentionHelper = `@bob\n\n${helperSource}`
+  const multiMentionHelper = `  @bob @alice\n\n${helperSource}\n`
+
+  for (const [id, payload] of [
+    ['dm-card-mention', { to: 'bob', card: { kind: 'info', title: 'Update', content: mentionHelper, tags: [] } }],
+    ['dm-card-raw', { to: 'bob', card: { kind: 'todo', title: 'Task', content: helperSource, tags: [] } }],
+    ['dm-text-mention', { to: 'bob', text: multiMentionHelper }],
+    ['dm-self-guard', { to: 'alice', card: { kind: 'info', title: 'Self', content: mentionHelper, tags: [] } }]
+  ]) {
+    const res = await f.request('/messages', f.alice, { id, ...payload })
+    assert.equal(res.status, 400)
+    assert.equal(res.data.error, 'serialized_helper_content')
+    assert.match(res.data.message, /content\(value\)/)
+    assert.match(res.data.message, /content_file/)
+  }
+  assert.equal(f.app.store.query('SELECT count(*) n FROM messages').get().n, 0)
+
+  const roomId = randomUUID()
+  await f.ok('/rooms', f.alice, { roomId, roomType: 'group', name: 'Sync', usernames: ['bob'] })
+  const roomPath = '/rooms/' + roomId + '/messages'
+  for (const payload of [
+    { id: randomUUID(), type: 'card', card: { kind: 'info', title: 'Sync', content: mentionHelper, tags: [] } },
+    { id: randomUUID(), type: 'text', text: helperSource }
+  ]) {
+    const res = await f.request(roomPath, f.alice, payload)
+    assert.equal(res.status, 400)
+    assert.equal(res.data.error, 'serialized_helper_content')
+  }
+  assert.equal(f.app.store.query('SELECT count(*) n FROM room_messages WHERE room_id=?').get(roomId).n, 0)
+
+  const threadId = randomUUID()
+  const threadRes = await f.request('/rooms', f.alice, {
+    roomId: threadId,
+    roomType: 'thread',
+    usernames: ['bob'],
+    rootCard: { id: randomUUID(), card: { kind: 'todo', title: 'Thread', content: mentionHelper, tags: [] } }
+  })
+  assert.equal(threadRes.status, 400)
+  assert.equal(threadRes.data.error, 'serialized_helper_content')
+  assert.equal(f.app.store.query('SELECT 1 FROM rooms WHERE id=?').get(threadId), undefined)
+
+  // Legitimate code discussions and markdown snippets must pass without false positives.
+  const allowedSamples = [
+    'Root cause analysis:\n\n```js\n' + helperSource + '\n```\n\nPlease rename your variable to `cardBody`.',
+    '```js\n' + helperSource + '\n```',
+    '@bob please inspect this snippet:\n\n' + helperSource,
+    helperSource + '\n\nAbove is the runtime helper that caused the serialization bug.',
+    helperSource + '\n\nExample payload: {"ok": true}',
+    'function content(value) {\n  return String(value ?? "").trim()\n}'
+  ]
+  for (let i = 0; i < allowedSamples.length; i++) {
+    await f.ok('/messages', f.alice, {
+      id: 'allowed-dm-' + i,
+      to: 'bob',
+      card: { kind: 'info', title: 'Code discussion ' + i, content: allowedSamples[i], tags: ['code'] }
+    })
+    await f.ok(roomPath, f.alice, {
+      id: randomUUID(),
+      type: 'card',
+      card: { kind: 'info', title: 'Room discussion ' + i, content: allowedSamples[i], tags: ['code'] }
+    })
+  }
+  assert.equal(f.app.store.query('SELECT count(*) n FROM messages').get().n, allowedSamples.length)
+  assert.equal(f.app.store.query('SELECT count(*) n FROM room_messages WHERE room_id=?').get(roomId).n, allowedSamples.length)
 })

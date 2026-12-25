@@ -1,11 +1,27 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const { readFileSync, statSync } = require('node:fs')
 const { LiteRooms } = require('./rooms')
 const { basename } = require('node:path')
 const { PodpostError, httpError, usageError, missingError } = require('./errors')
 const { requireConnection, configPermissionWarning } = require('./config')
+const { version: CLIENT_VERSION } = require('../package.json')
+
+const PODPOST_UUID_NAMESPACE = Buffer.from('8b5f5c2e9a4d4f6a8c3e2e7b1d9a4c60', 'hex')
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function resolveIdempotencyId(scope, key) {
+  if (key === undefined) return randomUUID()
+  if (typeof key !== 'string' || !key.trim()) throw usageError('idempotency_key 必须是非空字符串')
+  const trimmed = key.trim()
+  if (UUID_RE.test(trimmed)) return trimmed.toLowerCase()
+  const hash = createHash('sha1').update(PODPOST_UUID_NAMESPACE).update(Buffer.from(`${scope}:${trimmed}`, 'utf8')).digest()
+  hash[6] = (hash[6] & 0x0f) | 0x50
+  hash[8] = (hash[8] & 0x3f) | 0x80
+  const hex = hash.subarray(0, 16).toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
 
 // Same limits as the lite server and the plugin's attachment uploader.
 const PART = 512 * 1024
@@ -39,7 +55,10 @@ class LiteBackend {
 
   async request(method, path, { body, rawBody } = {}) {
     requireConnection(this.config)
-    const headers = { authorization: `Bearer ${this.config.token}` }
+    const headers = {
+      authorization: `Bearer ${this.config.token}`,
+      'x-podpost-client-version': CLIENT_VERSION
+    }
     let payload
     if (rawBody !== undefined) {
       headers['content-type'] = 'application/octet-stream'
@@ -157,11 +176,11 @@ class LiteBackend {
     return { ok: true }
   }
 
-  async send({ to, kind, title, content, tags, files }) {
-    return { ok: true, messageId: await this.sendCard({ to, kind, title, content, tags, files }) }
+  async send({ to, kind, title, content, tags, files, idempotencyKey }) {
+    return { ok: true, messageId: await this.sendCard({ to, kind, title, content, tags, files, idempotencyKey }) }
   }
 
-  async reply(id, { text, files, noStatus }) {
+  async reply(id, { text, files, noStatus, idempotencyKey }) {
     const source = await this.findCard(id)
     const messageId = await this.sendCard({
       to: source.from,
@@ -169,15 +188,16 @@ class LiteBackend {
       title: `Re: ${source.card.title}`,
       content: text ?? '',
       tags: ['agent-result'],
-      files
+      files,
+      idempotencyKey
     })
     await this.handled(id, false)
     if (!noStatus) await this.status(id, 'done')
     return { ok: true, messageId }
   }
 
-  async sendCard({ to, kind, title, content, tags, files }) {
-    const id = randomUUID()
+  async sendCard({ to, kind, title, content, tags, files, idempotencyKey }) {
+    const id = resolveIdempotencyId('podpost:agent:dm', idempotencyKey)
     const attachments = []
     for (const file of files ?? []) attachments.push(await this.upload(file))
     const data = await this.request('POST', '/api/messages', {
@@ -236,4 +256,4 @@ class LiteBackend {
   }
 }
 
-module.exports = { LiteBackend, PART, FILE_LIMIT, mimeOf }
+module.exports = { LiteBackend, PART, FILE_LIMIT, mimeOf, resolveIdempotencyId }

@@ -10,10 +10,10 @@ const COMMANDS = {
   release: { positional: 1 },
   status: { positional: 1, values: { state: 'string', note: 'string' }, required: ['state'] },
   handled: { positional: 1, booleans: ['undo'] },
-  reply: { positional: 1, values: { text: 'string', 'text-file': 'string' }, booleans: ['no-status'], repeat: ['file'] },
+  reply: { positional: 1, values: { text: 'string', 'text-file': 'string', 'idempotency-key': 'string' }, booleans: ['no-status'], repeat: ['file'] },
   send: {
     positional: 0,
-    values: { to: 'string', kind: 'string', title: 'string', content: 'string', 'content-file': 'string' },
+    values: { to: 'string', kind: 'string', title: 'string', content: 'string', 'content-file': 'string', 'idempotency-key': 'string' },
     repeat: ['tag', 'file'],
     required: ['kind', 'title']
   },

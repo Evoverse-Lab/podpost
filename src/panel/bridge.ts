@@ -306,7 +306,7 @@ export function createMcpAppsFrame(): FrameApi {
 
   const initialized = rpc('ui/initialize', {
     protocolVersion: '2026-01-26',
-    appInfo: { name: 'podpost', version: '0.5.0' },
+    appInfo: { name: 'podpost', version: '0.5.1' },
     appCapabilities: {}
   }, 10_000)
     .then(result => {

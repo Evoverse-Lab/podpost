@@ -1,10 +1,22 @@
 // The lite server client: one plain HTTP API (JSON in, JSON out) plus the SSE stream
 // that pushes new messages, read receipts and card status. The panel has no network,
 // so every call runs here in the worker.
-import type { BackendCapabilities, CardClaim, CardStatus, HiddenPreferenceSnapshot, MessageOrigin, PresenceBot, RoomPresence, SharedCard, WsState } from './protocol'
+import type {
+  BackendCapabilities,
+  CardClaim,
+  CardStatus,
+  ClientVersionPolicy,
+  HiddenPreferenceSnapshot,
+  MessageOrigin,
+  PresenceBot,
+  RoomPresence,
+  SharedCard,
+  WsState
+} from './protocol'
 import { createHash } from 'node:crypto'
 import { FILE_LIMIT, NETWORK_PART, validId, type AttachmentSpec } from './attachment-types'
 import { normalizeEndpoint } from './backend'
+import { CLIENT_VERSION } from './client-version'
 
 /** A fetch response, narrowed to what this client reads (plain fetch satisfies it). */
 export type ResponseLike = {
@@ -50,14 +62,21 @@ export type ServerMessage = {
 }
 
 export type ServerPeer = { name: string; at: number }
-export type ServerMe = { username: string; unread: number; peers: (ServerPeer | string)[]; capabilities?: BackendCapabilities }
+export type ServerMe = {
+  username: string
+  unread: number
+  peers: (ServerPeer | string)[]
+  capabilities?: BackendCapabilities
+  clientVersionPolicy?: ClientVersionPolicy
+}
 export type AuthAnswer = { token: string; username: string }
 
 export class ServerError extends Error {
   constructor(
     message: string,
     readonly status?: number,
-    readonly code?: string
+    readonly code?: string,
+    readonly retryAfterMs?: number
   ) {
     super(message)
     this.name = 'ServerError'
@@ -67,16 +86,31 @@ export class ServerError extends Error {
 const JSON_HEADERS = { 'content-type': 'application/json', accept: 'application/json' }
 const RETRIES = 3
 
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined
+  const trimmed = header.trim()
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - Date.now())
+  return undefined
+}
+
 export class LiteClient {
   private readonly base: string
+  private readonly clientVersion: string | null
 
   constructor(
     server: string,
     private readonly token: string | null,
     private readonly fetchImpl: FetchLike = defaultFetch,
-    private readonly owner?: string
+    private readonly owner?: string,
+    clientVersion: string | null = CLIENT_VERSION
   ) {
     this.base = normalizeEndpoint(server)
+    this.clientVersion = clientVersion
   }
 
   get server(): string {
@@ -91,6 +125,7 @@ export class LiteClient {
   ): Promise<T> {
     const run = async (): Promise<T> => {
       const headers: Record<string, string> = { accept: 'application/json' }
+      if (this.clientVersion) headers['x-podpost-client-version'] = this.clientVersion
       if (this.token) headers.authorization = `Bearer ${this.token}`
       let payload: string | Uint8Array | undefined
       if (options.raw) {
@@ -109,13 +144,17 @@ export class LiteClient {
           ...(payload === undefined ? {} : { body: payload }),
           signal: AbortSignal.timeout(options.timeoutMs ?? 20_000)
         })
-      } catch (error) {
+      } catch {
         throw new ServerError('无法连接 Lite 服务器', undefined, 'network')
       }
       const text = await response.text()
       if (!response.ok) {
         let message = `服务器返回 HTTP ${response.status}`
-        let code = response.status === 404 ? 'not_found' : response.status === 401 ? 'unauthorized' : 'unavailable'
+        let code = response.status === 404 ? 'not_found'
+          : response.status === 401 ? 'unauthorized'
+          : response.status === 426 ? 'upgrade_required'
+          : response.status === 429 ? 'rate_limited'
+          : 'unavailable'
         try {
           const parsed = JSON.parse(text) as { error?: unknown; message?: unknown }
           if (typeof parsed.message === 'string' && parsed.message.trim()) message = parsed.message
@@ -123,7 +162,8 @@ export class LiteClient {
         } catch {
           // A proxy or a crash may answer plain text; keep the HTTP status message.
         }
-        throw new ServerError(message, response.status, code)
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
+        throw new ServerError(message, response.status, code, retryAfterMs)
       }
       if (!text.trim()) return undefined as T
       try {
@@ -135,10 +175,20 @@ export class LiteClient {
     return options.retry === false ? run() : retryTransient(run)
   }
 
-  async health(): Promise<{ ok: true; api: number; capabilities?: BackendCapabilities }> {
-    const answer = await this.request<{ ok?: unknown; api?: unknown; capabilities?: BackendCapabilities }>('GET', '/api/health', undefined, { retry: false })
+  async health(): Promise<{ ok: true; api: number; capabilities?: BackendCapabilities; clientVersionPolicy?: ClientVersionPolicy }> {
+    const answer = await this.request<{
+      ok?: unknown
+      api?: unknown
+      capabilities?: BackendCapabilities
+      clientVersionPolicy?: ClientVersionPolicy
+    }>('GET', '/api/health', undefined, { retry: false })
     if (answer?.ok !== true) throw new ServerError('这不是 Podpost Lite 服务器')
-    return { ok: true, api: typeof answer.api === 'number' ? answer.api : 1, ...(answer.capabilities && { capabilities: answer.capabilities }) }
+    return {
+      ok: true,
+      api: typeof answer.api === 'number' ? answer.api : 1,
+      ...(answer.capabilities && { capabilities: answer.capabilities }),
+      ...(answer.clientVersionPolicy && { clientVersionPolicy: answer.clientVersionPolicy })
+    }
   }
 
   register(input: { invite: string; username: string; password: string }): Promise<{ ok: true }> {
@@ -149,9 +199,9 @@ export class LiteClient {
     return this.request('POST', '/api/login', input, { retry: false })
   }
 
-  stream(handlers: StreamHandlers) {
+  stream(handlers: StreamHandlers, retry?: ServerStreamRetryOptions) {
     if (!this.token) throw new ServerError('Lite 未登录', 401, 'unauthorized')
-    return new ServerStream(this.base, this.token, this.fetchImpl, handlers)
+    return new ServerStream(this.base, this.token, this.fetchImpl, handlers, retry, this.clientVersion)
   }
 
   async listPeers(me?: string | null) {
@@ -183,7 +233,8 @@ export class LiteClient {
     files?: { id: string }[]
     origin?: MessageOrigin
   }): Promise<{ ok: true; id: string; attachments?: AttachmentMetadata[] }> {
-    return this.request('POST', '/api/messages', input)
+    // OutboxService owns exponential backoff + Retry-After scheduling for DM sends.
+    return this.request('POST', '/api/messages', input, { retry: false })
   }
 
   markRead(id: string): Promise<{ ok: true }> {
@@ -216,7 +267,7 @@ export class LiteClient {
   }
 
   async commitAttachment(file: AttachmentSpec, binding?: { roomId: string; messageId: string }): Promise<AttachmentMetadata> {
-    const {id: uploadId, name, size, mime} = file
+    const { id: uploadId, name, size, mime } = file
     const meta = await this.request<AttachmentMetadata>('POST', '/api/attachments/commit', {
       uploadId, name, size, mime, ...binding
     }, { timeoutMs: 60_000 })
@@ -229,8 +280,10 @@ export class LiteClient {
   }
 
   async attachmentHash(id: string, size: number): Promise<string> {
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` }
+    if (this.clientVersion) headers['x-podpost-client-version'] = this.clientVersion
     const response = await this.fetchImpl(`${this.base}/api/attachments/${encodeURIComponent(id)}`, {
-      method: 'GET', headers: { authorization: `Bearer ${this.token}` },
+      method: 'GET', headers,
       redirect: 'error', signal: AbortSignal.timeout(120_000)
     })
     if (!response.ok || !response.body) throw new ServerError('附件不可用', response.status, 'not_found')
@@ -248,6 +301,7 @@ export class LiteClient {
   async attachmentPart(id: string, part: number, legacyDm = false): Promise<Buffer> {
     if (!validId(id)) throw new ServerError('附件无效')
     const headers: Record<string, string> = { accept: 'application/octet-stream' }
+    if (this.clientVersion) headers['x-podpost-client-version'] = this.clientVersion
     if (this.token) headers.authorization = `Bearer ${this.token}`
     const args = { method: 'GET', headers, redirect: 'error' as const, signal: AbortSignal.timeout(60_000) }
     const path = `${this.base}/api/attachments/${id}`
@@ -310,7 +364,7 @@ export class LiteClient {
         const member = action === 'bot_remove' ? fields.botId : 'user:' + (action === 'member_leave' ? this.owner : fields.username)
         return this.request('DELETE', room + '/members/' + encodeURIComponent(String(member)))
       }
-      case 'message_send': return this.request('POST', room + '/messages', { ...fields, ...(triggerId && { triggerId }) })
+      case 'message_send': return this.request('POST', room + '/messages', { ...fields, ...(triggerId && { triggerId }) }, { retry: false })
       case 'message_list': return this.request('GET', room + '/messages' + query(fields))
       case 'message_get': return this.request('GET', room + '/messages/' + encodeURIComponent(String(fields.messageId)))
       case 'read_mark': return this.request('POST', room + '/read', fields)
@@ -337,7 +391,7 @@ export class LiteClient {
 type AttachmentMetadata = { id: string; name: string; mime: string; size: number }
 type RoomOperation = Record<string, unknown> & { action: string; roomId?: string; cardId?: string; triggerId?: string }
 
-/** Network failures, 5xx and 429 are worth another try; 4xx answers are not. */
+/** Network failures and 5xx are worth another try; 4xx (including 426) are not. */
 export function retryable(error: unknown): boolean {
   if (!(error instanceof ServerError)) return true
   if (error.code === 'network') return true
@@ -352,7 +406,11 @@ export async function retryTransient<T>(run: () => Promise<T>, attempts = RETRIE
     } catch (error) {
       last = error
       if (!retryable(error) || attempt === attempts - 1) throw error
-      await new Promise(resolve => setTimeout(resolve, 300 * 2 ** attempt))
+      const base = 300 * 2 ** attempt
+      const wait = error instanceof ServerError && error.retryAfterMs !== undefined
+        ? Math.min(Math.max(base, error.retryAfterMs), 5_000)
+        : base
+      await new Promise(resolve => setTimeout(resolve, wait))
     }
   }
   throw last
@@ -385,9 +443,10 @@ export function parseSseBlock(block: string): SseEvent | null {
 export class SseParser {
   private buffer = ''
 
-  push(chunk: string): SseEvent[] {
+  push(chunk: string): { events: SseEvent[]; heartbeat: boolean } {
     this.buffer += chunk
     const events: SseEvent[] = []
+    let heartbeat = false
     for (;;) {
       const boundary = /\r?\n\r?\n/.exec(this.buffer)
       if (!boundary) {
@@ -398,13 +457,16 @@ export class SseParser {
       this.buffer = this.buffer.slice(boundary.index + boundary[0].length)
       const event = parseSseBlock(block)
       if (event) events.push(event)
+      else if (block.includes(': ping')) heartbeat = true
     }
-    return events
+    return { events, heartbeat }
   }
 }
 
 export type StreamHandlers = {
   onEvent: (event: SseEvent) => void | Promise<unknown>
+  /** Called when `onEvent` throws; transport stays alive and triggers background reconciliation. */
+  onEventError?: (event: SseEvent, error: unknown) => void
   loadCursor?: () => Promise<string | null>
   saveCursor?: (id: string) => Promise<void>
   onState: (state: WsState) => void
@@ -412,12 +474,24 @@ export type StreamHandlers = {
   onUnauthorized?: () => void
 }
 
-/** Reconnecting SSE reader; the worker translates its events for the panel. */
+export type ServerStreamRetryOptions = {
+  initial?: number
+  max?: number
+  /** How long a connection must stay healthy before resetting backoff attempts (default 10s). */
+  healthyMs?: number
+  /** Coalescing window for best-effort cursor writes (default 50ms). */
+  cursorFlushMs?: number
+}
+
+/** Reconnecting SSE reader with transport-level fault isolation from storage and event handlers. */
 export class ServerStream {
   private stopped = true
   private attempts = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   private controller: AbortController | null = null
+  private cursorTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingCursor: string | null = null
+  private flushingCursor = false
   /** Last server sequence, replayed by the server on reconnect. */
   lastId: string | null = null
 
@@ -426,8 +500,9 @@ export class ServerStream {
     private readonly token: string,
     private readonly fetchImpl: FetchLike,
     private readonly handlers: StreamHandlers,
-    /** Test seam: shorten the first reconnect delay and the cap. */
-    private readonly retry: { initial?: number; max?: number } = {}
+    /** Test seam: shorten reconnect delays and healthy window. */
+    private readonly retry: ServerStreamRetryOptions = {},
+    private readonly clientVersion: string | null = CLIENT_VERSION
   ) {}
 
   connect(): void {
@@ -440,6 +515,7 @@ export class ServerStream {
   close(): void {
     this.stopped = true
     this.clearTimer()
+    this.flushCursorNow()
     this.controller?.abort()
     this.controller = null
     this.handlers.onState('disconnected')
@@ -472,6 +548,7 @@ export class ServerStream {
     const controller = new AbortController()
     this.controller = controller
     let heartbeat: ReturnType<typeof setTimeout> | undefined
+    let healthyTimer: ReturnType<typeof setTimeout> | undefined
     const watch = () => {
       clearTimeout(heartbeat)
       heartbeat = setTimeout(() => controller.abort(), 65_000)
@@ -479,9 +556,15 @@ export class ServerStream {
     }
     watch()
     const headers: Record<string, string> = { accept: 'text/event-stream' }
+    if (this.clientVersion) headers['x-podpost-client-version'] = this.clientVersion
     if (this.token) headers.authorization = `Bearer ${this.token}`
     try {
-      this.lastId ??= await this.handlers.loadCursor?.() ?? null
+      if (this.lastId === null) {
+        this.lastId = await this.handlers.loadCursor?.().catch(error => {
+          this.handlers.log(`warn SSE loadCursor failed: ${String(error)}`)
+          return null
+        }) ?? null
+      }
       if (controller !== this.controller) return
       if (this.lastId) headers['last-event-id'] = this.lastId
       const response = await this.fetchImpl(`${this.base}/api/stream`, { method: 'GET', headers, signal: controller.signal, redirect: 'error' })
@@ -493,9 +576,15 @@ export class ServerStream {
       }
       if (!response.ok) throw new ServerError(`实时连接失败（HTTP ${response.status}）`, response.status)
       const baseline = response.headers.get('x-podpost-event-id')
-      if (!this.lastId && baseline) await this.checkpoint(baseline)
+      if (!this.lastId && baseline) this.checkpoint(baseline)
       if (controller !== this.controller) return
-      this.attempts = 0
+      // Only reset backoff attempts after the stream stays healthy for `healthyMs` (default 10s),
+      // or after a heartbeat ping lands cleanly. Immediate HTTP 200 disconnects must keep backing off.
+      const healthyMs = this.retry.healthyMs ?? 10_000
+      healthyTimer = setTimeout(() => {
+        if (controller === this.controller && !this.stopped) this.attempts = 0
+      }, healthyMs)
+      healthyTimer.unref?.()
       this.handlers.onState('connected')
       if (response.body) {
         const decoder = new TextDecoder()
@@ -503,19 +592,32 @@ export class ServerStream {
         for await (const chunk of response.body) {
           if (controller !== this.controller || this.stopped) return
           watch()
-          for (const event of parser.push(decoder.decode(chunk, { stream: true }))) {
+          const parsed = parser.push(decoder.decode(chunk, { stream: true }))
+          if (parsed.heartbeat) this.attempts = 0
+          for (const event of parsed.events) {
             if (controller !== this.controller) return
             if (event.event !== 'stream_reset' && event.id && this.lastId && Number(event.id) <= Number(this.lastId)) continue
-            await this.handlers.onEvent(event)
-            if (event.id && controller === this.controller) await this.checkpoint(event.id)
+            try {
+              await this.handlers.onEvent(event)
+            } catch (eventError) {
+              // Isolate business/storage handler failures from the SSE transport socket.
+              this.handlers.log(`warn Lite SSE 事件处理异常 (${event.event}): ${String(eventError)}`)
+              try {
+                this.handlers.onEventError?.(event, eventError)
+              } catch { /* Never let error hook kill the socket. */ }
+            }
+            // Advance in-memory cursor regardless of downstream handler failure so a poison event
+            // cannot force a tight replay loop.
+            if (event.id && controller === this.controller) this.checkpoint(event.id)
           }
         }
       }
-    } catch (error) {
+    } catch {
       if (controller !== this.controller || this.stopped) return
       this.handlers.log('Lite SSE 连接中断，将重试')
     } finally {
       clearTimeout(heartbeat)
+      clearTimeout(healthyTimer)
       if (controller === this.controller) this.controller = null
     }
     if (this.stopped) return
@@ -523,9 +625,40 @@ export class ServerStream {
     this.schedule()
   }
 
-  private async checkpoint(id: string): Promise<void> {
+  /** Updates in-memory `lastId` immediately, then schedules best-effort debounced cursor persistence. */
+  private checkpoint(id: string): void {
     if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id))) return
-    await this.handlers.saveCursor?.(id)
     this.lastId = id
+    if (!this.handlers.saveCursor) return
+    this.pendingCursor = id
+    const flushMs = this.retry.cursorFlushMs ?? 50
+    if (flushMs <= 0) {
+      this.flushCursorNow()
+      return
+    }
+    if (!this.cursorTimer) {
+      this.cursorTimer = setTimeout(() => {
+        this.cursorTimer = null
+        this.flushCursorNow()
+      }, flushMs)
+      this.cursorTimer.unref?.()
+    }
+  }
+
+  private flushCursorNow(): void {
+    if (this.cursorTimer) {
+      clearTimeout(this.cursorTimer)
+      this.cursorTimer = null
+    }
+    if (this.flushingCursor || !this.pendingCursor || !this.handlers.saveCursor) return
+    const target = this.pendingCursor
+    this.pendingCursor = null
+    this.flushingCursor = true
+    void this.handlers.saveCursor(target)
+      .catch(error => this.handlers.log(`warn SSE saveCursor(${target}) failed: ${String(error)}`))
+      .finally(() => {
+        this.flushingCursor = false
+        if (this.pendingCursor && this.pendingCursor !== target) this.flushCursorNow()
+      })
   }
 }

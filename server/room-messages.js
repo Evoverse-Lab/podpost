@@ -1,7 +1,7 @@
 'use strict'
 
 const { randomUUID } = require('node:crypto')
-const { ensure } = require('./http')
+const { ensure, assertSafeContent } = require('./http')
 const {
   fields,
   valid,
@@ -67,11 +67,14 @@ class RoomMessages {
           requestData.card.tags.every(t => typeof t === 'string') &&
           [undefined, 'info', 'todo'].includes(requestData.card.kind)
       )
+      assertSafeContent(requestData.card.content)
       const a = requestData.assignees === undefined ? 'all' : requestData.assignees
       valid(a === 'all' || (Array.isArray(a) && a.length && a.every(k => word(k))))
       normalized.assignees = a === 'all' ? a : [...new Set(a.map(k => placeholders.get(k) ?? k))].sort()
-    } else
+    } else {
       valid(typeof requestData.text === 'string' && (requestData.text.trim() || requestData.attachments?.length))
+      assertSafeContent(requestData.text)
+    }
     valid(requestData.mentions === undefined || Array.isArray(requestData.mentions))
     const mentions = new Map()
     for (const m of requestData.mentions ?? []) {

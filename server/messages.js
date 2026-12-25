@@ -1,7 +1,7 @@
 'use strict'
 
 const { isDeepStrictEqual } = require('node:util')
-const { ApiError, ensure, identifier } = require('./http')
+const { ApiError, ensure, identifier, assertSafeContent } = require('./http')
 
 const LIMIT = 64 * 1024
 const LEASE_MS = 10 * 60_000
@@ -30,11 +30,13 @@ function content({ text, card }) {
   if (text !== undefined) {
     ensure(typeof text === 'string', 400, 'invalid_text', 'Expected a text string.')
     ensure(Buffer.byteLength(text) <= LIMIT, 413, 'text_too_large', 'Text exceeds 64 KiB.')
+    assertSafeContent(text)
   }
   if (card === undefined) return { text: text ?? null, card: null }
   ensure(card && typeof card.title === 'string' && typeof card.content === 'string' &&
     Array.isArray(card.tags) && card.tags.every(tag => typeof tag === 'string') &&
     (card.kind === undefined || ['info', 'todo'].includes(card.kind)), 400, 'invalid_card', 'Invalid card.')
+  assertSafeContent(card.content)
   const serialized = JSON.stringify(card)
   ensure(Buffer.byteLength(serialized) <= LIMIT, 413, 'card_too_large', 'Card exceeds 64 KiB.')
   return { text: text ?? null, card: serialized }
@@ -198,24 +200,28 @@ class Messages {
   }
 
   read(owner, id) {
+    const cleanId = identifier(id)
+    if (cleanId.startsWith('podpost-upgrade:')) return { ok: true }
     return this.store.write(() => {
-      const anchor = this.store.query('SELECT sender,recipient,seq FROM messages WHERE id=?').get(identifier(id))
+      const anchor = this.store.query('SELECT sender,recipient,seq FROM messages WHERE id=?').get(cleanId)
       ensure(anchor, 404, 'message_not_found', 'Unknown message.')
       ensure(anchor.sender === owner || anchor.recipient === owner, 403, 'forbidden', 'Message is private.')
       const peer = anchor.sender === owner ? anchor.recipient : anchor.sender
       const { changes } = this.store.query(`UPDATE messages SET is_read=1
         WHERE sender=? AND recipient=? AND seq<=? AND is_read=0`).run(peer, owner, anchor.seq)
-      if (changes) this.store.event(peer, 'read_receipt', { threadId: owner, by: owner, upTo: id, at: Date.now() })
+      if (changes) this.store.event(peer, 'read_receipt', { threadId: owner, by: owner, upTo: cleanId, at: Date.now() })
       return { ok: true }
     })
   }
 
   handled(owner, id, { handled }) {
     ensure(typeof handled === 'boolean', 400, 'invalid_handled', 'Expected a boolean.')
+    const cleanId = identifier(id)
+    if (cleanId.startsWith('podpost-upgrade:')) return { ok: true }
     return this.store.write(() => {
-      this.receivedCard(owner, id)
+      this.receivedCard(owner, cleanId)
       this.store.query('UPDATE messages SET handled_at=CASE WHEN ? THEN coalesce(handled_at,?) END WHERE id=?')
-        .run(Number(handled), Date.now(), id)
+        .run(Number(handled), Date.now(), cleanId)
       return { ok: true }
     })
   }

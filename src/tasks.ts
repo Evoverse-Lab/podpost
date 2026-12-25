@@ -1,12 +1,10 @@
-// Agent results: wait for the result file, fall back to the terminal tail, return it once.
+// Agent results: wait for the result file, fall back to the terminal tail, return it once with deterministic UUIDv5.
 import { access, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
+import { handoffDeliveryId, taskResultId } from './idempotency'
 import type { OrcaHandoff, PrivateTask, ReviewDraft } from './protocol'
 import { normalizeCard, WorkStore } from './work-store'
 import type { ChatService } from './chat'
-
-/** Lines of the agent terminal read when no result file ever appears. */
-const RESULT_TERMINAL_LINES = 200
 
 /** ANSI CSI/OSC sequences and lone escapes, which `terminal.read` can still carry. */
 const ANSI_SEQUENCE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-_])/g
@@ -44,7 +42,6 @@ export class TaskRunner {
   private readonly inFlight = new Set<string>()
 
   constructor(private readonly deps: TaskDeps) {}
-
 
   /** agent.status.changed: append a system line to the thread that launched the agent. */
   async onStatus(event: {
@@ -143,6 +140,7 @@ export class TaskRunner {
         ...(failed ? ['agent-result-failed'] : [])
       ]
     })
+    const deliveryId = taskResultId(task.taskId!)
     await this.sendBack(task.autoSend !== false, {
       id: `result-${task.taskId}`,
       version: 1,
@@ -155,7 +153,7 @@ export class TaskRunner {
       card
     }, fromTerminal
       ? { sent: `结果文件未生成，已用终端输出发回给 ${task.threadId}（终端捕获）`, drafted: 'agent 已完成，结果（终端捕获）已放入待审批' }
-      : { sent: `已自动发回给 ${task.threadId}`, drafted: 'agent 已完成，结果已放入待审批' }, task.cardId)
+      : { sent: `已自动发回给 ${task.threadId}`, drafted: 'agent 已完成，结果已放入待审批' }, deliveryId, task.cardId)
     if (fromTerminal) {
       // There is no file to archive: the terminal kept the only copy.
     } else {
@@ -169,29 +167,36 @@ export class TaskRunner {
     await this.deps.work.handled(task.terminalId)
   }
 
-  /** The shared result-return path: send the card to the colleague, or file it in 待审批. */
-  private async sendBack(autoSend: boolean, draft: ReviewDraft, lines: { sent: string; drafted: string }, sourceId?: string, incomingCard?: boolean): Promise<void> {
+  /** The shared result-return path: send the card to the colleague with deterministic id, or file it in 待审批. */
+  private async sendBack(
+    autoSend: boolean,
+    draft: ReviewDraft,
+    lines: { sent: string; drafted: string },
+    deliveryId: string,
+    sourceId?: string,
+    incomingCard?: boolean
+  ): Promise<void> {
     if (autoSend) {
-      await this.deps.chat.sendMessage({ to: draft.to, card: draft.card }, { owner: draft.owner, sourceId, incomingCard, deliveryLine: lines.sent })
+      await this.deps.chat.sendMessage(
+        { id: deliveryId, to: draft.to, card: draft.card },
+        { owner: draft.owner, sourceId, incomingCard, deliveryLine: lines.sent }
+      )
     } else {
       await this.deps.work.addDraft(draft)
       await this.deps.chat.systemLine(draft.to, lines.drafted)
     }
   }
 
-  /** A bot reply or worker result returns through the same path; only real text reaches here. */
-  async deliverHandoff(owner: string, handoff: OrcaHandoff, incomingCard?: boolean): Promise<void> {
-    if (handoff.roomId) {
-      if (!this.deps.deliverRoom) throw new Error('群回信服务未就绪')
-      return this.deps.deliverRoom(owner, handoff)
-    }
-    const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId
-    if (!peer) return
+  private buildHandoffDraft(owner: string, handoff: OrcaHandoff, peer: string, failureNote?: string): {
+    draft: ReviewDraft
+    agent: string
+    sourceId?: string
+  } {
     const sourceId = handoff.kbSource ? undefined : handoff.cardId
     const target = handoff.target
     const agent = target.kind === 'bot' ? `bot:${target.bot}` : target.agent
     const failed = handoff.state === 'failed'
-    await this.sendBack(handoff.autoSend, {
+    const draft: ReviewDraft = {
       id: `handoff-${handoff.id}`,
       version: 1,
       owner,
@@ -208,13 +213,47 @@ export class TaskRunner {
           'agent-result',
           target.kind === 'bot' ? 'orca-bot' : target.kind === 'agent' ? 'orca-agent' : 'orca-worker',
           ...(failed ? ['handoff-failed'] : []),
+          ...(failureNote ? ['auto-return-failed'] : []),
           ...(sourceId ? [`re:${sourceId}`] : [])
         ]
       }),
-      ...(failed && handoff.failureKind && handoff.failureKind !== 'other'
-        ? { failureKind: handoff.failureKind, ...(handoff.error ? { failureError: handoff.error } : {}) }
-        : {})
-    }, { sent: `${agent} 的结果已自动发回给 ${peer}`, drafted: `${agent} 的结果已放入待审批` }, sourceId, incomingCard)
+      ...(failureNote
+        ? { failureKind: 'other' as const, failureError: failureNote }
+        : failed && handoff.failureKind && handoff.failureKind !== 'other'
+          ? { failureKind: handoff.failureKind, ...(handoff.error ? { failureError: handoff.error } : {}) }
+          : {})
+    }
+    return { draft, agent, sourceId }
+  }
+
+  /** A bot reply or worker result returns through the same path; only real text reaches here. */
+  async deliverHandoff(owner: string, handoff: OrcaHandoff, incomingCard?: boolean, deliveryId?: string): Promise<void> {
+    if (handoff.roomId) {
+      if (!this.deps.deliverRoom) throw new Error('群回信服务未就绪')
+      return this.deps.deliverRoom(owner, handoff)
+    }
+    const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId
+    if (!peer) return
+    const { draft, agent, sourceId } = this.buildHandoffDraft(owner, handoff, peer)
+    const id = deliveryId ?? handoffDeliveryId(handoff.id)
+    await this.sendBack(
+      handoff.autoSend,
+      draft,
+      { sent: `${agent} 的结果已自动发回给 ${peer}`, drafted: `${agent} 的结果已放入待审批` },
+      id,
+      sourceId,
+      incomingCard
+    )
+  }
+
+  /** Fallback after 5 failed auto-return attempts: moves result to 待审批 and stops background retries. */
+  async draftFailedHandoff(owner: string, handoff: OrcaHandoff, reason: string): Promise<void> {
+    if (handoff.roomId) return
+    const peer = handoff.kbSource ? handoff.replyToPeer : handoff.threadId
+    if (!peer || !handoff.result) return
+    const { draft, agent } = this.buildHandoffDraft(owner, handoff, peer, `自动回传连续失败：${reason}`)
+    await this.deps.work.addDraft(draft)
+    await this.deps.chat.systemLine(peer, `${agent} 的自动回传连续失败，已停止后台重试并转为待审批草稿`)
   }
 
   /** Tells the thread once that no result was found, leaving `resultHandled` false so a

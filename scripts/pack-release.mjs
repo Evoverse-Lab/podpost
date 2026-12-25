@@ -48,6 +48,7 @@ const SERVER_PATHS = [
   'server/index.js',
   'server/messages.js',
   'server/package.json',
+  'server/policy.js',
   'server/preferences.js',
   'server/room-bots.js',
   'server/room-http.js',

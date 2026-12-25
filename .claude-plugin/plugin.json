@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "podpost",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Self-hosted agentic collaboration for engineering teams — structured context cards, rooms, one-click handoff, and 12 built-in MCP tools.",
   "author": {
     "name": "Podpost"

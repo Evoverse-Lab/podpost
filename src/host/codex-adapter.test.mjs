@@ -723,8 +723,9 @@ test('real local codex CLI installs, lists, loads MCP, and removes podpost plugi
   const addedMarketplace = run(['plugin', 'marketplace', 'add', repoRoot, '--json'])
   assert.equal(addedMarketplace.marketplaceName, 'podpost')
 
+  const repoVersion = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')).version
   const available = run(['plugin', 'list', '--marketplace', 'podpost', '--available', '--json'])
-  assert.ok(available.available.some((p) => p.pluginId === 'podpost@podpost' && p.version === '0.5.0'))
+  assert.ok(available.available.some((p) => p.pluginId === 'podpost@podpost' && p.version === repoVersion))
 
   const installed = run(['plugin', 'add', 'podpost@podpost', '--json'])
   assert.equal(installed.pluginId, 'podpost@podpost')

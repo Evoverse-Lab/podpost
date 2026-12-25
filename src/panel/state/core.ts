@@ -4,6 +4,7 @@ import { t } from '../i18n'
 import type {
   BackendCapabilities,
   BackendKind,
+  ClientVersionPolicy,
   HindsightStatus,
   Bank,
   KbHandoffOptions,
@@ -185,6 +186,10 @@ export type State = {
   accountSyncError: string
   settingsError: string
   settingsSaved: boolean
+  clientVersion: string
+  clientVersionPolicy: ClientVersionPolicy | null
+  upgradeRequiredMessage: string
+  upgradeDismissedVersion: string
   /** Seeded DiceBear avatars as data URLs, fetched by the worker. */
   /** `null` remembers a failed fetch so the panel does not retry every redraw. */
   avatars: Record<string, string | null>
@@ -231,6 +236,10 @@ const initialState = (): State => ({
   accountSyncError: '',
   settingsError: '',
   settingsSaved: false,
+  clientVersion: '',
+  clientVersionPolicy: null,
+  upgradeRequiredMessage: '',
+  upgradeDismissedVersion: '',
   avatars: {}
 })
 

@@ -88,6 +88,13 @@ async function roomRequest(app, owner, req, pathname, params) {
     fields(requestData)
   if (['POST', 'PUT', 'PATCH'].includes(req.method)) requestData = await json(req)
   else valid(!req.headers['transfer-encoding'] && !Number(req.headers['content-length']))
+  if (route.method === 'POST' && route.path === 'rooms/:id/messages') {
+    app.versionPolicy?.enforceSendMinimum(req)
+    const existing = typeof requestData?.id === 'string'
+      ? app.store.query('SELECT 1 FROM room_messages WHERE id=?').get(requestData.id)
+      : null
+    if (!existing) app.rateLimiter?.consume(owner)
+  }
   const rooms = new Rooms(app.store, app.attachments, owner)
   // Expiry commits even if the subsequent operation rejects an expired credential.
   app.store.write(() => {

@@ -928,12 +928,13 @@ class App {
         });
     }
     confirmSendCard(payload, peer) {
+        const id = crypto.randomUUID();
         this.store.ui.ask({
             title: (0, i18n_1.t)('发送卡片'),
             body: (0, i18n_1.t)("把《{0}》发给 {1}？发送后会实时通知对方。", payload.card.title, peer),
             confirmLabel: (0, i18n_1.t)('发送'),
             run: async () => {
-                await this.store.chat.sendCard(peer, payload.card);
+                await this.store.chat.sendCard(peer, payload.card, id);
                 this.toast((0, i18n_1.t)("已发送给 {0}", peer));
             }
         });
@@ -1289,6 +1290,7 @@ class App {
         }, (0, dom_1.h)('span', { class: `dot ${s.ws === 'connected' ? 'ok' : s.ws === 'connecting' ? 'warn' : 'off'}` }), s.ws === 'connected' ? (0, i18n_1.t)('已连接') : s.ws === 'connecting' ? (0, i18n_1.t)('连接中') : (0, i18n_1.t)('未连接')));
         const credentials = s.backend !== null && (s.tab !== 'settings' || this.store.settings.page !== 'home' || this.store.ui.reviewing)
             ? (0, notice_1.credentialsBanner)(this.store) : null;
+        const upgrade = s.backend !== null ? (0, notice_1.upgradeBanner)(this) : null;
         const alert = s.alert
             ? (0, dom_1.h)('div', { class: 'alert' }, (0, dom_1.icon)('bell', 13), (0, dom_1.h)('span', { class: 'grow', text: (0, i18n_1.t)("{0} 发来新消息", s.alert.from) }), (0, dom_1.h)('button', { class: 'btn sm', on: { click: () => void this.store.conversations.open(s.alert.from) } }, (0, i18n_1.t)('查看')), (0, dom_1.h)('button', { class: 'icon-btn', attrs: { title: (0, i18n_1.t)('关闭'), 'aria-label': (0, i18n_1.t)('关闭提醒') }, on: { click: () => this.store.session.dismissAlert() } }, (0, dom_1.icon)('close', 12)))
             : null;
@@ -1316,7 +1318,7 @@ class App {
         const drops = (0, drop_1.dropSheet)(this, this.drag.dragging);
         const dialog = (0, pieces_1.dialogView)(this) ?? (0, archive_1.archiveDialog)(this);
         const toast = (0, pieces_1.toastView)(this);
-        return [top, credentials, alert, s.backend === null ? null : tabs, view, drops, dialog, toast].filter((node) => node !== null);
+        return [top, credentials, upgrade, alert, s.backend === null ? null : tabs, view, drops, dialog, toast].filter((node) => node !== null);
     }
     screen(active) {
         const s = this.store.s;
@@ -1919,7 +1921,7 @@ function createMcpAppsFrame() {
     });
     const initialized = rpc('ui/initialize', {
         protocolVersion: '2026-01-26',
-        appInfo: { name: 'podpost', version: '0.5.0' },
+        appInfo: { name: 'podpost', version: '0.5.1' },
         appCapabilities: {}
     }, 10_000)
         .then(result => {
@@ -4039,7 +4041,9 @@ exports.english = {
     "查看 Bot 状态（{0}）": "Bot Status ({0})",
     "为 {0} 开启 MCP": "Enable MCP for {0}",
     "已接入 {0} 个 Agent": "{0} Agents connected",
-    "群聊已创建": "Group created"
+    "群聊已创建": "Group created",
+    "获取更新": "Get Update",
+    "关闭升级提示": "Dismiss upgrade notice"
 };
 
   }],
@@ -4870,6 +4874,7 @@ class ChatStore {
     peersLoaded = false;
     historyFailed = false;
     retries = new Set();
+    draftIds = new Map();
     attachments;
     constructor(core) {
         this.core = core;
@@ -4909,6 +4914,14 @@ class ChatStore {
             s.texts = { ...s.texts, [this.core.key(peer)]: text };
         }, false);
     }
+    textSubmissionId(key, text) {
+        const existing = this.draftIds.get(key);
+        if (existing && existing.payload === text)
+            return existing.id;
+        const id = crypto.randomUUID();
+        this.draftIds.set(key, { payload: text, id });
+        return id;
+    }
     async send(to) {
         const key = this.core.key(to);
         const raw = this.text(to);
@@ -4922,8 +4935,12 @@ class ChatStore {
         try {
             if (selection)
                 await this.attachments.send(this.core.s.username, to, raw.trim(), selection);
-            else
-                await this.core.request('message.send', { to, text: raw.trim() }, 60000);
+            else {
+                const trimmed = raw.trim();
+                const id = this.textSubmissionId(key, trimmed);
+                await this.core.request('message.send', { to, text: trimmed, id }, 60000);
+                this.draftIds.delete(key);
+            }
             if (this.core.s.texts[key] === raw)
                 this.core.update((s) => { s.texts = { ...s.texts, [key]: '' }; });
         }
@@ -4935,8 +4952,8 @@ class ChatStore {
             this.core.update((s) => { s.sending = { ...s.sending, [key]: false }; });
         }
     }
-    sendCard(to, card) {
-        return this.core.request('card.send', { to, card }, 60000);
+    sendCard(to, card, id) {
+        return this.core.request('card.send', { to, card, ...(id ? { id } : {}) }, 60000);
     }
     /** Retries storing one failed outgoing message; the same id keeps it idempotent. */
     retrying(id) { return this.retries.has(this.core.key(id)); }
@@ -5430,6 +5447,10 @@ const initialState = () => ({
     accountSyncError: '',
     settingsError: '',
     settingsSaved: false,
+    clientVersion: '',
+    clientVersionPolicy: null,
+    upgradeRequiredMessage: '',
+    upgradeDismissedVersion: '',
     avatars: {}
 });
 class DeskState {
@@ -6602,6 +6623,7 @@ const blankCard = () => ({ kind: 'todo', title: '', content: '', tags: [] });
 class ReviewStore {
     core;
     workEpoch = 0;
+    cardSubmissions = new Map();
     constructor(core) {
         this.core = core;
     }
@@ -6698,7 +6720,12 @@ class ReviewStore {
             }
             else if (send) {
                 const owner = this.core.accountKey;
-                const sent = await this.core.chat.sendCard(editor.to, card);
+                const payload = JSON.stringify([editor.to, card]);
+                const prior = this.cardSubmissions.get(key);
+                const id = prior?.payload === payload ? prior.id : crypto.randomUUID();
+                this.cardSubmissions.set(key, { payload, id });
+                const sent = await this.core.chat.sendCard(editor.to, card, id);
+                this.cardSubmissions.delete(key);
                 if (editor.replyTo && sent.memoryId)
                     this.rememberReply(owner, sent.memoryId, editor.replyTo);
                 if (this.cardKey(editor.to, editor.replyTo) !== key)
@@ -7494,7 +7521,7 @@ class RoomsStore {
                         return;
                     attachments.consume(key, selection);
                 }
-                await this.core.chat.sendCard(to, card);
+                await this.core.chat.sendCard(to, card, attempt.id);
             }
             else if (form.roomId) {
                 await this.core.request('rooms.sendCard', { roomId: form.roomId, ...input }, 60000);
@@ -7623,6 +7650,11 @@ class SessionStore {
             s.alert = null;
         });
     }
+    dismissUpgrade(version) {
+        this.core.update((s) => {
+            s.upgradeDismissedVersion = version;
+        });
+    }
     resetAccount() {
         this.core.rooms.reset();
         this.core.conversations.reset();
@@ -7719,6 +7751,9 @@ class SessionStore {
                 s.tokenError = session.tokenError ?? '';
                 s.ws = session.ws;
                 s.tokenStore = session.tokenStore ?? 'keyring';
+                s.clientVersion = session.clientVersion ?? s.clientVersion;
+                s.clientVersionPolicy = session.clientVersionPolicy ?? null;
+                s.upgradeRequiredMessage = session.upgradeRequiredMessage ?? '';
                 if (!changedAccount) {
                     if (options?.refreshKnowledge || changedHindsight || (hadKnowledge && !this.supports('knowledge')))
                         this.core.kb.invalidateBanks();
@@ -11349,15 +11384,42 @@ function highlightCardMentions(card, matcher) {
 }
 
   }],
-  "src/panel/views/notice.ts": [{"../i18n":"src/panel/i18n.ts","../../protocol":"src/protocol.ts","../dom":"src/panel/dom.ts"}, function(require, module, exports) {
+  "src/panel/views/notice.ts": [{"../i18n":"src/panel/i18n.ts","../../protocol":"src/protocol.ts","../../version-policy":"src/version-policy.ts","../dom":"src/panel/dom.ts"}, function(require, module, exports) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.upgradeBanner = upgradeBanner;
 exports.credentialsBanner = credentialsBanner;
 exports.friendlyError = friendlyError;
 exports.inlineNotice = inlineNotice;
 const i18n_1 = require("../i18n");
 const protocol_1 = require("../../protocol");
+const version_policy_1 = require("../../version-policy");
 const dom_1 = require("../dom");
+function upgradeBanner(ctx) {
+    const { s, session } = ctx.store;
+    const status = (0, version_policy_1.evaluateVersionPolicy)(s.clientVersion || version_policy_1.CLIENT_VERSION_FALLBACK, s.clientVersionPolicy);
+    const requiredMsg = s.upgradeRequiredMessage;
+    if (!requiredMsg && status.level === 'ok')
+        return null;
+    if (!requiredMsg && status.level === 'recommended' && status.targetVersion && s.upgradeDismissedVersion === status.targetVersion) {
+        return null;
+    }
+    const required = !!requiredMsg || status.level === 'required';
+    const text = requiredMsg || status.message;
+    const downloadUrl = status.downloadUrl || s.clientVersionPolicy?.downloadUrl;
+    return (0, dom_1.h)('div', {
+        class: 'alert upgrade-banner' + (required ? ' required' : ''),
+        attrs: { role: 'alert', 'data-upgrade-banner': required ? 'required' : 'recommended' }
+    }, (0, dom_1.icon)('info', 13), (0, dom_1.h)('span', { class: 'grow', text }), downloadUrl
+        ? (0, dom_1.h)('button', { class: 'btn sm primary', on: { click: () => ctx.openLink(downloadUrl) } }, (0, i18n_1.t)('获取更新'))
+        : null, !required && status.targetVersion
+        ? (0, dom_1.h)('button', {
+            class: 'icon-btn',
+            attrs: { title: (0, i18n_1.t)('关闭'), 'aria-label': (0, i18n_1.t)('关闭升级提示') },
+            on: { click: () => session.dismissUpgrade(status.targetVersion) }
+        }, (0, dom_1.icon)('close', 12))
+        : null);
+}
 function credentialsBanner(store, settings = false) {
     const { s, session } = store;
     const notice = (0, i18n_1.t)((0, protocol_1.credentialNotice)(s.username, s.hasToken)) ||
@@ -12212,6 +12274,71 @@ exports.BOT_RATE_LIMIT_MAX = 5;
 exports.BOT_RATE_LIMIT_WINDOW_MS = 60_000;
 exports.ROOM_CARD_CLAIM_MS = 600_000;
 exports.ROOM_PAGE_MAX = 100;
+
+  }],
+  "src/version-policy.ts": [{}, function(require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CLIENT_VERSION_FALLBACK = void 0;
+exports.parseSemver = parseSemver;
+exports.compareSemver = compareSemver;
+exports.evaluateVersionPolicy = evaluateVersionPolicy;
+exports.CLIENT_VERSION_FALLBACK = '0.5.1';
+function parseSemver(raw) {
+    if (typeof raw !== 'string')
+        return null;
+    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim());
+    if (!match)
+        return null;
+    return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ?? ''];
+}
+/** Returns -1 when a < b, 0 when a == b, 1 when a > b. Returns null if either is invalid. */
+function compareSemver(a, b) {
+    const pa = parseSemver(a);
+    const pb = parseSemver(b);
+    if (!pa || !pb)
+        return null;
+    for (let i = 0; i < 3; i++) {
+        if (pa[i] < pb[i])
+            return -1;
+        if (pa[i] > pb[i])
+            return 1;
+    }
+    if (!pa[3] && !pb[3])
+        return 0;
+    if (!pa[3])
+        return 1;
+    if (!pb[3])
+        return -1;
+    return pa[3] < pb[3] ? -1 : pa[3] > pb[3] ? 1 : 0;
+}
+function evaluateVersionPolicy(currentVersion, policy) {
+    if (!policy)
+        return { level: 'ok', message: '' };
+    if (policy.minVersion) {
+        const cmp = compareSemver(currentVersion, policy.minVersion);
+        if (cmp !== null && cmp < 0) {
+            return {
+                level: 'required',
+                targetVersion: policy.recommendedVersion || policy.minVersion,
+                message: policy.upgradeMessage || `当前 Podpost 版本（${currentVersion}）过低，请尽快升级至 ${policy.recommendedVersion || policy.minVersion} 或更高版本。`,
+                ...(policy.downloadUrl ? { downloadUrl: policy.downloadUrl } : {})
+            };
+        }
+    }
+    if (policy.recommendedVersion) {
+        const cmp = compareSemver(currentVersion, policy.recommendedVersion);
+        if (cmp !== null && cmp < 0) {
+            return {
+                level: 'recommended',
+                targetVersion: policy.recommendedVersion,
+                message: policy.upgradeMessage || `发现 Podpost 新版本 ${policy.recommendedVersion}（当前 ${currentVersion}），建议尽快升级以获得稳定性与消息防重修复。`,
+                ...(policy.downloadUrl ? { downloadUrl: policy.downloadUrl } : {})
+            };
+        }
+    }
+    return { level: 'ok', message: '' };
+}
 
   }]
 };

@@ -197,3 +197,15 @@ test('attachments upload in 512 KiB parts, commit, then bind to the message', as
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('send and reply derive deterministic UUIDv5 ids when idempotencyKey is supplied and include client version header', async () => {
+  const { backend: lite, calls } = backend((call) => {
+    if (call.url.endsWith('/api/messages')) return { body: { ok: true, id: JSON.parse(call.body).id } }
+    return { body: { ok: true } }
+  })
+  const first = await lite.send({ to: 'chen', kind: 'info', title: 'T', content: 'C', tags: [], idempotencyKey: 'retry-key-1' })
+  const second = await lite.send({ to: 'chen', kind: 'info', title: 'T', content: 'C', tags: [], idempotencyKey: 'retry-key-1' })
+  assert.equal(first.messageId, second.messageId)
+  assert.match(first.messageId, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.ok(calls[0].headers['x-podpost-client-version'], 'expected X-Podpost-Client-Version header')
+})

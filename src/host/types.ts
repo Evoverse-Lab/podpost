@@ -158,7 +158,8 @@ export type HostAdapterCallbacks = {
   onMarkHandled?: (owner: string, id: string) => Promise<void>
   onPublishStatus?: (owner: string, handoff: OrcaHandoff, resultDelivered: boolean) => Promise<void>
   isIncomingCard?: (owner: string, peer: string, id: string) => boolean
-  onDeliver?: (owner: string, handoff: OrcaHandoff, incomingCard?: boolean) => Promise<void>
+  onDeliver?: (owner: string, handoff: OrcaHandoff, incomingCard?: boolean, deliveryId?: string) => Promise<void>
+  onDeliveryFailed?: (owner: string, handoff: OrcaHandoff, reason: string) => Promise<void>
 }
 
 /** Minimal surface BotRouter requires from any host adapter or bridge. */

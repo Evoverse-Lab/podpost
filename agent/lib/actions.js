@@ -1,7 +1,7 @@
 'use strict'
 
 const { readFileSync } = require('node:fs')
-const { usageError } = require('./errors')
+const { usageError, assertSafeContent } = require('./errors')
 const { LiteBackend } = require('./lite')
 
 const STATES = new Set(['working', 'done', 'failed', 'context'])
@@ -101,15 +101,16 @@ function createActions(config, options = {}) {
       if (roomId !== undefined) return rooms.card('card_mark_handled', roomId, requireId(id), { handled: !optionalFlag(undo, '--undo') })
       return backend.handled(requireId(id), optionalFlag(undo, '--undo'))
     },
-    reply({ id, text, textFile, files, noStatus, roomId } = {}) {
+    reply({ id, text, textFile, files, noStatus, roomId, idempotencyKey } = {}) {
       requireId(id)
       requireFiles(files)
       const content = textValue({ text, textFile }, 'text', 'textFile', 'text')
-      const options = { text: content, files: files ?? [], noStatus: optionalFlag(noStatus, '--no-status') }
+      assertSafeContent(content)
+      const options = { text: content, files: files ?? [], noStatus: optionalFlag(noStatus, '--no-status'), ...(idempotencyKey !== undefined ? { idempotencyKey } : {}) }
       if (roomId !== undefined) return rooms.reply(requireId(roomId), id, options)
       return backend.reply(id, options)
     },
-    send({ to, kind, title, content, contentFile, tags, files, roomId, toList, assignees, mentions } = {}) {
+    send({ to, kind, title, content, contentFile, tags, files, roomId, toList, assignees, mentions, idempotencyKey } = {}) {
       if ([to, roomId, toList].filter(v => v !== undefined).length !== 1) throw usageError('请选择一个目的地 --to、--room-id 或 --to-list')
       if (to !== undefined && (typeof to !== 'string' || !to)) throw usageError('缺少 --to')
       if (to !== undefined && (assignees !== undefined || mentions !== undefined)) throw usageError('负责人和提及需要群目的地')
@@ -118,9 +119,10 @@ function createActions(config, options = {}) {
       requireStringList(tags, 'tags')
       requireFiles(files)
       const body = textValue({ content, contentFile }, 'content', 'contentFile', 'content')
-      if (to === undefined) return rooms.send({ roomId, toList, assignees, mentions, files: files ?? [],
+      assertSafeContent(body)
+      if (to === undefined) return rooms.send({ roomId, toList, assignees, mentions, files: files ?? [], ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         card: { kind, title, content: body ?? '', tags: tags ?? [] } })
-      return backend.send({ to, kind, title, content: body ?? '', tags: tags ?? [], files: files ?? [] })
+      return backend.send({ to, kind, title, content: body ?? '', tags: tags ?? [], files: files ?? [], ...(idempotencyKey !== undefined ? { idempotencyKey } : {}) })
     },
     whoami() {
       return backend.whoami()

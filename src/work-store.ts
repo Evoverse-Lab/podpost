@@ -1,11 +1,73 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { compactCardForCache, putCriticalJson, truncateUtf8 } from './bounded-storage'
 import type { PrivateTask, ReviewDraft, SharedCard, Work } from './protocol'
 
 /** orca.storage key of the task ids already told their result file is missing. */
-const MISSING_KEY = 'result-missing'
+export const MISSING_KEY = 'result-missing'
+export const WORK_KEY = 'work:v2'
+export const WORK_BUDGET = 96 * 1024
+export const MISSING_BUDGET = 16 * 1024
+export const MISSING_TTL_MS = 7 * 86_400_000
+const MISSING_LIMIT = 100
+const COMPLETED_KEEP_LIMIT = 30
 
 export function normalizeCard(card: SharedCard): SharedCard {
   return { kind: card.kind === 'todo' ? 'todo' : 'info', title: card.title.trim(), content: card.content.trim(), tags: [...new Set(card.tags.map(tag => tag.trim()).filter(Boolean))] }
+}
+
+export function compactWork(work: Work): Work {
+  const activeTasks = work.tasks.filter(task => !task.resultHandled)
+  const completedTasks = work.tasks
+    .filter(task => task.resultHandled)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, COMPLETED_KEEP_LIMIT)
+    .map(task => ({ ...task, prompt: truncateUtf8(task.prompt, 512) }))
+
+  const pendingDrafts = work.drafts.filter(draft => !draft.handled)
+  const handledDrafts = work.drafts
+    .filter(draft => !!draft.handled)
+    .sort((a, b) => (b.handled?.at ?? b.at) - (a.handled?.at ?? a.at))
+    .slice(0, COMPLETED_KEEP_LIMIT)
+    .map(draft => ({
+      ...draft,
+      request: truncateUtf8(draft.request, 512),
+      card: compactCardForCache(draft.card, 1024)
+    }))
+
+  return {
+    tasks: [...activeTasks, ...completedTasks],
+    drafts: [...pendingDrafts, ...handledDrafts]
+  }
+}
+
+export function pruneWorkForBudget(work: Work): Work | null {
+  const handled = work.drafts.filter(d => !!d.handled)
+  if (handled.length > 0) {
+    handled.sort((a, b) => (b.handled?.at ?? b.at) - (a.handled?.at ?? a.at))
+    const keep = handled.slice(0, Math.max(0, Math.floor(handled.length / 2)))
+    return { ...work, drafts: [...work.drafts.filter(d => !d.handled), ...keep] }
+  }
+  const completed = work.tasks.filter(t => t.resultHandled)
+  if (completed.length > 0) {
+    completed.sort((a, b) => b.at - a.at)
+    const keep = completed.slice(0, Math.max(0, Math.floor(completed.length / 2)))
+    return { ...work, tasks: [...work.tasks.filter(t => !t.resultHandled), ...keep] }
+  }
+  // Last resort: drop oldest pending draft only if still over budget with multiple pending drafts.
+  if (work.drafts.length > 1) {
+    const sorted = [...work.drafts].sort((a, b) => a.at - b.at)
+    return { ...work, drafts: sorted.slice(1) }
+  }
+  return null
+}
+
+export function pruneMissingNotices(notices: Record<string, number>, now = Date.now()): Record<string, number> {
+  const cutoff = now - MISSING_TTL_MS
+  const fresh = Object.entries(notices)
+    .filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && at >= cutoff)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MISSING_LIMIT)
+  return Object.fromEntries(fresh)
 }
 
 export class WorkStore {
@@ -13,16 +75,23 @@ export class WorkStore {
   constructor(private readonly orca: OrcaWorkerApi) {}
 
   private async all(): Promise<Work> {
-    const stored = await this.orca.storage.get('private-work') as Work | null
-    return stored ?? { tasks: [], drafts: [] }
+    const stored = await this.orca.storage.get(WORK_KEY) as Work | null
+    if (stored && typeof stored === 'object' && Array.isArray(stored.tasks) && Array.isArray(stored.drafts)) {
+      return { tasks: [...stored.tasks], drafts: [...stored.drafts] }
+    }
+    return { tasks: [], drafts: [] }
   }
 
   async list(owner: string | null): Promise<Work> {
     await this.tail
     const work = await this.all()
-    const drafts = work.drafts.filter(draft => draft.owner === owner).sort((a,b) => a.at - b.at)
+    const drafts = work.drafts.filter(draft => draft.owner === owner).sort((a, b) => a.at - b.at)
     const handledDrafts = drafts.filter(draft => draft.handled)
-    return { tasks: work.tasks.filter(task => task.owner === owner), drafts: drafts.filter(draft => !draft.handled), ...(handledDrafts.length ? { handledDrafts } : {}) }
+    return {
+      tasks: work.tasks.filter(task => task.owner === owner),
+      drafts: drafts.filter(draft => !draft.handled),
+      ...(handledDrafts.length ? { handledDrafts } : {})
+    }
   }
 
   private change<T>(action: (work: Work) => { owner: string; result: T } | null | Promise<{ owner: string; result: T }>): Promise<T | undefined> {
@@ -30,7 +99,11 @@ export class WorkStore {
       const work = await this.all()
       const changed = await action(work)
       if (!changed) return
-      await this.orca.storage.set('private-work', work)
+      const compacted = compactWork(work)
+      await putCriticalJson(this.orca.storage, WORK_KEY, compacted, {
+        maxBytes: WORK_BUDGET,
+        prune: pruneWorkForBudget
+      })
       this.orca.panels.post('work.changed', { owner: changed.owner })
       return changed.result
     })
@@ -65,10 +138,19 @@ export class WorkStore {
    *  so a compensation pass retries the result without repeating the message. */
   noteMissing(taskId: string): Promise<boolean> {
     const write = this.tail.then(async () => {
-      const notices = (await this.orca.storage.get(MISSING_KEY) as Record<string, number> | null) ?? {}
+      const now = Date.now()
+      const raw = (await this.orca.storage.get(MISSING_KEY) as Record<string, number> | null) ?? {}
+      const notices = pruneMissingNotices(raw, now)
       if (notices[taskId] !== undefined) return false
-      notices[taskId] = Date.now()
-      await this.orca.storage.set(MISSING_KEY, notices)
+      notices[taskId] = now
+      await putCriticalJson(this.orca.storage, MISSING_KEY, pruneMissingNotices(notices, now), {
+        maxBytes: MISSING_BUDGET,
+        prune: current => {
+          const entries = Object.entries(current).sort((a, b) => b[1] - a[1])
+          if (entries.length <= 1) return null
+          return Object.fromEntries(entries.slice(0, Math.floor(entries.length / 2)))
+        }
+      })
       return true
     })
     this.tail = write.catch(() => {})

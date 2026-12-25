@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "podpost",
   "name": "Podpost",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "description": "Hand off context cards to teammates, Bots, and coding agents inside Orca. Follow their replies in one self-hosted team workspace.",
   "icon": "assets/icon.png",

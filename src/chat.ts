@@ -1,16 +1,18 @@
-// Chat: threads, sending, read receipts, history recall and the offline catch-up.
+// Chat: threads, sending via OutboxService, read receipts, history recall and offline catch-up.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Attachments } from './attachments'
 import { validId, type AttachmentSpec } from './attachment-types'
 import { CardStatusService, parseStatus } from './card-status'
 import type { CardStatus, ChatMessage, SharedCard } from './protocol'
-import { InboxStore, type OutboxMessage } from './inbox'
-import type { LiteClient, ServerMessage } from './lite-client'
+import { InboxStore } from './inbox'
+import { ServerError, type LiteClient, type ServerMessage } from './lite-client'
+import { OutboxService, type OutboxDeliveryErrorInfo, type OutboxEntry } from './outbox'
 import { normalizeCard } from './work-store'
 import { asTrimmedString, codedError } from './util'
 
 /** orca.storage key of the newest incoming message a notification already covered. */
 const NOTIFY_KEY = 'notify-watermark'
+
 export type ChatDeps = {
   ready: () => Promise<void>
   storage: OrcaWorkerApi['storage']
@@ -22,8 +24,12 @@ export type ChatDeps = {
   notify: (title: string, body?: string, thread?: string) => Promise<void>
   statusBar: () => Promise<void>
   activity?: (owner: string, key: string, at: number) => Promise<number | undefined>
+  onUpgradeRequired?: (message: string) => void
   postChat: () => void
   log: (message: string) => void
+  /** Test seams for outbox retry scheduling. */
+  outboxBaseBackoffMs?: number
+  outboxMaxAttempts?: number
 }
 
 export class ChatService {
@@ -31,24 +37,41 @@ export class ChatService {
   private watermark = 0
   /** True when no watermark was ever stored: the first run only sets a baseline, no catch-up. */
   private freshInstall = true
-  /** Ids whose retain is running right now: a retry must not double-post. */
-  private readonly persisting = new Set<string>()
   private recallingLite?: Promise<{ added: number }>
 
   readonly statuses: CardStatusService
+  readonly outbox: OutboxService
 
-  constructor(private readonly deps: ChatDeps, private readonly attachments = new Attachments()) { this.statuses = new CardStatusService(deps) }
+  constructor(private readonly deps: ChatDeps, private readonly attachments = new Attachments()) {
+    this.statuses = new CardStatusService(deps)
+    this.outbox = new OutboxService({
+      storage: deps.storage,
+      me: deps.me,
+      deliver: (entry, onProgress) => this.deliverOutboxEntry(entry, onProgress),
+      classifyError: (entry, error) => this.classifyDeliveryError(entry, error),
+      onSent: (entry, result) => this.onOutboxSent(entry, result),
+      onChanged: () => deps.postChat(),
+      log: deps.log,
+      ...(deps.outboxBaseBackoffMs !== undefined ? { baseBackoffMs: deps.outboxBaseBackoffMs } : {}),
+      ...(deps.outboxMaxAttempts !== undefined ? { maxAttempts: deps.outboxMaxAttempts } : {})
+    })
+  }
 
-  /** Loads the notification watermark before the first catch-up. */
+  /** Loads the notification watermark, card status outbox, and durable message outbox. */
   async init(): Promise<void> {
-    await this.statuses.init()
+    await Promise.all([this.statuses.init(), this.outbox.load()])
     const mark = await this.deps.storage.get(NOTIFY_KEY)
     this.watermark = typeof mark === 'number' && Number.isFinite(mark) ? mark : 0
     this.freshInstall = mark === null
   }
 
-/** One summary desktop notification for messages that landed while this plugin was not
- *  running, then the watermark moves past them so a restart never repeats the summary. */
+  dispose(): void {
+    this.outbox.dispose()
+    this.statuses.dispose()
+  }
+
+  /** One summary desktop notification for messages that landed while this plugin was not
+   *  running, then the watermark moves past them so a restart never repeats the summary. */
   async catchUp(): Promise<void> {
     const me = this.deps.me()
     if (!me) return
@@ -92,15 +115,20 @@ export class ChatService {
     void this.deps.storage.set(NOTIFY_KEY, at).catch((error) => this.deps.log(`watermark: ${String(error)}`))
   }
 
-  /** Every stored message of my threads, plus the unread count. */
+  /** Every stored message of my threads (active Outbox merged with hot history cache), plus unread count. */
   list() {
     const me = this.deps.me()
-    const messages = me ? this.deps.inbox.messages.filter(item => item.from === me || item.to === me).map((item: OutboxMessage) => {
-      if (!item.handleOnDelivery && !item.deliveryLine) return this.deps.inbox.forOwner(me, item)
-      const { handleOnDelivery, deliveryLine, ...visible } = item
-      return this.deps.inbox.forOwner(me, visible)
-    }) : []
-    return { messages, unread: messages.filter(item => item.to === me && !item.read && !item.handled && item.type !== 'system').length }
+    if (!me) return { messages: [] as ChatMessage[], unread: 0 }
+    const pending = this.outbox.listMessages(me)
+    const pendingIds = new Set(pending.map(item => item.id))
+    const history = this.deps.inbox.messages
+      .filter(item => (item.from === me || item.to === me) && !pendingIds.has(item.id))
+      .map(item => this.deps.inbox.forOwner(me, item))
+    const messages = [...pending, ...history].sort((a, b) => b.at - a.at)
+    return {
+      messages,
+      unread: messages.filter(item => item.to === me && !item.read && !item.handled && item.type !== 'system').length
+    }
   }
 
   page(after?: string) {
@@ -126,9 +154,12 @@ export class ChatService {
 
   private liteMessage(item: ServerMessage, me: string): ChatMessage {
     const { claim, ...message } = item
-    return { ...message, ...(claim && { claim }),
+    return {
+      ...message,
+      ...(claim && { claim }),
       threadId: item.from === me ? item.to : item.from,
-      ...(item.from === me && { peerRead: item.read, read: true, sendState: 'sent' as const }) }
+      ...(item.from === me && { peerRead: item.read, read: true, sendState: 'sent' as const })
+    }
   }
 
   async receive(event: string, data: unknown) {
@@ -202,9 +233,11 @@ export class ChatService {
     if (source?.card && peer !== owner && source.from === peer && source.to === owner) return this.deps.inbox.forOwner(owner, source)
   }
 
-  /** Queues locally before posting to Podpost so failed writes can be retried. */
-  async sendMessage(input: { to: string; text: string; id?: string; files?: AttachmentSpec[] } | { to: string; card: SharedCard },
-    autoReply?: { owner: string; sourceId?: string; incomingCard?: boolean; deliveryLine: string }): Promise<{ ok: true; notified: boolean; memoryId: string | null }> {
+  /** Queues into Tier 1 durable OutboxService (WAL) before posting to Podpost so retries stay idempotent. */
+  async sendMessage(
+    input: { to: string; text: string; id?: string; files?: AttachmentSpec[] } | { to: string; card: SharedCard; id?: string },
+    autoReply?: { owner: string; sourceId?: string; incomingCard?: boolean; deliveryLine: string }
+  ): Promise<{ ok: true; notified: boolean; memoryId: string | null }> {
     await this.deps.ready()
     const to = asTrimmedString(input.to)
     const card = 'card' in input ? normalizeCard(input.card) : undefined
@@ -218,39 +251,53 @@ export class ChatService {
     const me = this.requireUsername()
     if (autoReply && autoReply.owner !== me) throw new Error('账号已切换')
     this.requireClient()
-    const id = 'id' in input && input.id ? input.id : crypto.randomUUID()
-    if (this.deps.inbox.messages.some(m => m.id === id && m.from === me && m.to === to)) {
+    const id = input.id ? input.id : crypto.randomUUID()
+    if (
+      this.outbox.has(id) ||
+      this.outbox.wasSent(id) ||
+      this.deps.inbox.messages.some(m => m.id === id && m.from === me && m.to === to)
+    ) {
       return { ok: true, notified: false, memoryId: id }
     }
     const at = Date.now()
-    const message: OutboxMessage = {
-      id,
-      threadId: to,
-      from: me,
-      to,
-      ...(card ? { type: 'card', card } as const : { type: 'text', text } as const),
-      at,
-      read: true,
-      sendState: 'sending',
-      ...(autoReply && { deliveryLine: autoReply.deliveryLine }),
-      ...(files && { text: text || '[附件]', attachments: files.map(f => f.id) })
-    }
-    // Appending the reply can evict its source. Record only a verified incoming card.
+    let handleOnDelivery: string | undefined
     if (autoReply?.sourceId && to !== me) {
       const source = this.incomingCard(me, to, autoReply.sourceId)
       if (source ? !source.handled : autoReply.incomingCard && !this.deps.inbox.find(autoReply.sourceId)) {
-        message.handleOnDelivery = autoReply.sourceId
+        handleOnDelivery = autoReply.sourceId
       }
     }
-    if (files) await this.attachments.prepare(message, files)
-    await this.deps.inbox.add(message)
-    this.deps.postChat()
-    // The write continues in the background; a restart resumes `sending` messages.
-    void this.persist(id)
+    const attachmentIds = files?.map(f => f.id)
+    if (files) {
+      const stagedMsg: ChatMessage = {
+        id,
+        threadId: to,
+        from: me,
+        to,
+        type: 'text',
+        text: text || '[附件]',
+        attachments: attachmentIds,
+        at,
+        read: true,
+        sendState: 'sending'
+      }
+      await this.attachments.prepare(stagedMsg, files)
+    }
+    await this.outbox.enqueue({
+      id,
+      owner: me,
+      to,
+      type: card ? 'card' : 'text',
+      ...(card ? { card } : { text: files ? text || '[附件]' : text }),
+      ...(attachmentIds?.length ? { attachments: attachmentIds } : {}),
+      at,
+      ...(handleOnDelivery ? { handleOnDelivery } : {}),
+      ...(autoReply ? { deliveryLine: autoReply.deliveryLine } : {})
+    })
     return { ok: true, notified: false, memoryId: id }
   }
 
-  /** Re-queues writes interrupted by a restart; the inbox itself is the persistent queue. */
+  /** Re-queues writes interrupted by a restart and kicks the bounded Outbox scheduler. */
   async resume(): Promise<void> {
     const me = this.deps.me()
     if (!me) return
@@ -258,13 +305,22 @@ export class ChatService {
       for (const message of await this.attachments.pending(me)) {
         if (this.deps.me() !== me) return
         const saved = this.deps.inbox.find(message.id)
-        if (saved?.sendState === 'sent') await this.attachments.clear(message)
-        else if (!saved) await this.deps.inbox.add(message)
+        if (saved?.sendState === 'sent' || this.outbox.wasSent(message.id)) {
+          await this.attachments.clear(message)
+        } else if (!this.outbox.has(message.id)) {
+          await this.outbox.enqueue({
+            id: message.id,
+            owner: message.from,
+            to: message.to,
+            type: message.card ? 'card' : 'text',
+            ...(message.card ? { card: message.card } : { text: message.text }),
+            ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+            at: message.at
+          }).catch(error => this.deps.log(`attachment outbox restore ${message.id} failed: ${String(error)}`))
+        }
       }
     }
-    for (const message of this.deps.inbox.messages) {
-      if (message.from === me && message.sendState === 'sending') void this.persist(message.id)
-    }
+    this.outbox.kick()
   }
 
   async stage(input: { owner: string; id: string; part: number; data: string }) {
@@ -283,78 +339,121 @@ export class ChatService {
     return answer
   }
 
-  /** Retries one failed write with the same document_id: the server keeps it idempotent. */
+  /** Retries one failed write with the same id: the server keeps it idempotent. */
   async retry(id: string): Promise<{ ok: true }> {
     await this.deps.ready()
     const me = this.requireUsername()
-    const message = this.deps.inbox.find(asTrimmedString(id))
-    if (!message || message.from !== me || message.type === 'system') throw codedError('invalid_params', '这条消息不能重试')
-    if (message.sendState !== 'failed') throw codedError('invalid_params', '这条消息不需要重试')
-    if (await this.deps.inbox.sendState(message.id, 'sending')) this.deps.postChat()
-    void this.persist(message.id)
+    const target = asTrimmedString(id)
+    const entry = this.outbox.find(target)
+    if (!entry || entry.owner !== me) throw codedError('invalid_params', '这条消息不能重试')
+    if (entry.state !== 'failed') throw codedError('invalid_params', '这条消息不需要重试')
+    await this.outbox.retry(me, target)
+    return { ok: true }
+  }
+
+  /** Explicitly discards one failed outgoing message from the durable outbox. */
+  async discard(id: string): Promise<{ ok: true }> {
+    await this.deps.ready()
+    const me = this.requireUsername()
+    const target = asTrimmedString(id)
+    const entry = this.outbox.find(target)
+    if (!entry || entry.owner !== me) throw codedError('invalid_params', '找不到这条待发消息')
+    await this.outbox.discard(me, target)
+    if (entry.attachments?.length) {
+      await this.attachments.clear({ from: entry.owner, to: entry.to, id: entry.id, attachments: entry.attachments }).catch(() => {})
+    }
     return { ok: true }
   }
 
   /** Outgoing messages whose write still failed; the settings page surfaces the count. */
   get failed(): number {
-    return this.deps.inbox.messages.filter((message) => message.sendState === 'failed').length
+    return this.outbox.failedCount(this.deps.me())
   }
 
-  private async persist(id: string): Promise<void> {
-    if (this.persisting.has(id)) return
-    const message: OutboxMessage | undefined = this.deps.inbox.find(id)
-    if (!message || message.type === 'system') return
-    this.persisting.add(id)
-    try {
-      const client = this.deps.client()
-      if (!client || this.deps.me() !== message.from) return
-      await this.persistMessage(client, message)
-    } catch (error) {
-      if (this.deps.me() !== message.from) return
-      const reason = message.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试'
-      this.deps.log('Podpost send failed: ' + ((error as {code?: string}).code ?? 'unavailable'))
-      const failed = await this.deps.inbox.sendState(id, 'failed', reason).catch(() => {
-        this.deps.log(`chat failure checkpoint ${id} failed`)
-        return true
-      })
-      if (failed) this.deps.postChat()
-    } finally {
-      this.persisting.delete(id)
+  private classifyDeliveryError(entry: OutboxEntry, error: unknown): OutboxDeliveryErrorInfo {
+    if (error instanceof ServerError) {
+      if (error.status === 426 || error.code === 'upgrade_required') {
+        this.deps.onUpgradeRequired?.(error.message)
+        return { retryable: false, message: error.message }
+      }
+      if (error.status === 429 || error.code === 'rate_limited') {
+        return { retryable: true, message: error.message, retryAfterMs: error.retryAfterMs }
+      }
+      if (error.status !== undefined && error.status >= 400 && error.status < 500) {
+        return { retryable: false, message: error.message }
+      }
+      if (error.code === 'network' || (error.status !== undefined && error.status >= 500)) {
+        return {
+          retryable: true,
+          message: entry.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试'
+        }
+      }
+    }
+    return {
+      retryable: true,
+      message: entry.attachments ? '附件或消息未能保存，请重试' : 'Podpost 消息未能保存，请重试'
     }
   }
 
-  private async persistMessage(client: LiteClient, message: OutboxMessage) {
-    const current = () => this.deps.me() === message.from && this.deps.client() === client
-    const localFiles = message.attachments
-    const ids = localFiles?.length ? await this.attachments.upload(message, client, current, percent => {
-      if (current() && message.uploadPercent !== percent) { message.uploadPercent = percent; this.deps.postChat() }
-    }) : []
-    if (!current()) return
-    await client.sendMessage({ id: message.id, to: message.to,
-      ...(message.card ? { card: message.card } : { text: message.text }),
-      ...(ids.length && { files: ids.map(id => ({ id })) }) })
-    if (!current()) return
-    const sourceId = message.handleOnDelivery
-    if (sourceId && this.incomingCard(message.from, message.to, sourceId)) {
-      await client.setHandled(sourceId, true).catch(() => this.deps.log('Lite 回信已送达，服务端处理标记暂未同步'))
+  private async deliverOutboxEntry(entry: OutboxEntry, onProgress: (percent: number) => void) {
+    const client = this.deps.client()
+    if (!client || this.deps.me() !== entry.owner) {
+      throw new ServerError('当前未连接到 Podpost 服务器', undefined, 'network')
     }
-    if (!current()) return
-    await this.confirmAutoReply(message)
-    if (ids.length) message.attachments = ids
-    if (await this.deps.inbox.sendState(message.id, 'sent')) this.deps.postChat()
-    if (localFiles) await this.attachments.clear({ ...message, attachments: localFiles }).catch(() => this.deps.log('attachment cleanup deferred'))
+    const current = () => this.deps.me() === entry.owner && this.deps.client() === client
+    const localFiles = entry.attachments
+    const ids = localFiles?.length
+      ? await this.attachments.upload({ from: entry.owner, to: entry.to, id: entry.id, attachments: localFiles }, client, current, onProgress)
+      : []
+    if (!current()) throw new ServerError('账号已切换', 409, 'conflict')
+    await client.sendMessage({
+      id: entry.id,
+      to: entry.to,
+      ...(entry.card ? { card: entry.card } : { text: entry.text }),
+      ...(ids.length ? { files: ids.map(id => ({ id })) } : {})
+    })
+    return { attachments: ids.length ? ids : undefined }
   }
 
-  private async confirmAutoReply(reply: OutboxMessage) {
-    if (!await this.deps.inbox.confirmAutoReply(reply) || this.deps.me() !== reply.from) return
-    this.deps.postChat()
-    await this.deps.statusBar()
+  private async onOutboxSent(entry: OutboxEntry, result: { attachments?: string[] } | void): Promise<void> {
+    const client = this.deps.client()
+    if (entry.handleOnDelivery && client && this.deps.me() === entry.owner && this.incomingCard(entry.owner, entry.to, entry.handleOnDelivery)) {
+      await client.setHandled(entry.handleOnDelivery, true).catch(() => this.deps.log('Lite 回信已送达，服务端处理标记暂未同步'))
+    }
+    const sentMessage: ChatMessage = {
+      id: entry.id,
+      threadId: entry.threadId,
+      from: entry.owner,
+      to: entry.to,
+      type: entry.type,
+      ...(entry.type === 'card' ? { card: entry.card } : { text: entry.text }),
+      ...(result?.attachments?.length ? { attachments: result.attachments } : {}),
+      at: entry.at,
+      read: true,
+      sendState: 'sent'
+    }
+    await this.deps.inbox.merge([sentMessage], entry.owner)
+    if (await this.deps.inbox.confirmAutoReply({
+      id: entry.id,
+      from: entry.owner,
+      to: entry.to,
+      threadId: entry.threadId,
+      handleOnDelivery: entry.handleOnDelivery,
+      deliveryLine: entry.deliveryLine
+    }) && this.deps.me() === entry.owner) {
+      await this.deps.statusBar()
+    }
+    if (entry.attachments?.length) {
+      await this.attachments.clear({ from: entry.owner, to: entry.to, id: entry.id, attachments: entry.attachments })
+        .catch(() => this.deps.log('attachment cleanup deferred'))
+    }
   }
 
   async markHandled(owner: string, id: string, handled: boolean, allowEvicted = false): Promise<boolean> {
     const lite = this.deps.client()
     const message = this.deps.inbox.find(id)
     if (lite && message?.to === owner && message.from !== owner && message.card) await lite.setHandled(id, handled)
+    if (!handled) await this.outbox.clearHandleOnDelivery(owner, id)
     if (owner !== this.deps.me() || !await this.deps.inbox.markHandled(owner, id, handled, allowEvicted)) return false
     this.deps.postChat()
     await this.deps.statusBar()
@@ -379,7 +478,7 @@ export class ChatService {
   async markThreadRead(input: { threadId: string; upTo?: string }): Promise<{ ok: true }> {
     await this.deps.ready()
     const me = this.requireUsername()
-    const anchor = this.deps.inbox.messages.filter(item => item.to === me && item.from !== me && item.type !== 'system' && item.from === input.threadId && (!input.upTo || input.upTo === item.id)).sort((left,right) => right.at - left.at)[0]
+    const anchor = this.deps.inbox.messages.filter(item => item.to === me && item.from !== me && item.type !== 'system' && item.from === input.threadId && (!input.upTo || input.upTo === item.id)).sort((left, right) => right.at - left.at)[0]
     if (!anchor) return { ok: true }
     await this.requireClient().markRead(anchor.id)
     const changed = await this.deps.inbox.acknowledge(anchor, false)

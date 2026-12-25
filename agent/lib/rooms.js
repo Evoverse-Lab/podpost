@@ -1,7 +1,22 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const { usageError, PodpostError } = require('./errors')
+
+const PODPOST_UUID_NAMESPACE = Buffer.from('8b5f5c2e9a4d4f6a8c3e2e7b1d9a4c60', 'hex')
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function resolveRoomIdempotencyId(scope, key) {
+  if (key === undefined) return randomUUID()
+  if (typeof key !== 'string' || !key.trim()) throw usageError('idempotency_key 必须是非空字符串')
+  const trimmed = key.trim()
+  if (UUID_RE.test(trimmed)) return trimmed.toLowerCase()
+  const hash = createHash('sha1').update(PODPOST_UUID_NAMESPACE).update(Buffer.from(`${scope}:${trimmed}`, 'utf8')).digest()
+  hash[6] = (hash[6] & 0x0f) | 0x50
+  hash[8] = (hash[8] & 0x3f) | 0x80
+  const hex = hash.subarray(0, 16).toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
 
 function unavailable() { return new PodpostError('当前后端未提供群功能', 1, 'unavailable') }
 
@@ -136,12 +151,12 @@ class LiteRooms {
     return { ok: true, messageId: message.id, roomId }
   }
 
-  async send({ roomId, toList, card, files, assignees, mentions }) {
+  async send({ roomId, toList, card, files, assignees, mentions, idempotencyKey }) {
     if (!await this.supported()) throw unavailable()
-    const id = randomUUID()
+    const id = resolveRoomIdempotencyId('podpost:agent:room:msg', idempotencyKey)
     if (toList === undefined) return this.publish(roomId, id, card, files, { assignees, mentions })
     if (!Array.isArray(toList) || !toList.length) throw usageError('to_list 至少需要一个参与者')
-    roomId = randomUUID()
+    roomId = resolveRoomIdempotencyId('podpost:agent:room:thread', idempotencyKey)
     const attachments = await this.attachments(roomId, id, files)
     const { room } = await this.request('POST', '/api/rooms', {
       roomId, roomType: 'thread', usernames: toList.filter(v => typeof v === 'string'),
@@ -150,10 +165,11 @@ class LiteRooms {
     return { ok: true, messageId: room.rootCardId, roomId: room.id }
   }
 
-  async reply(roomId, id, { text, files, noStatus }) {
+  async reply(roomId, id, { text, files, noStatus, idempotencyKey }) {
     const { message } = await this.message(roomId, id)
     if (message.type !== 'card') throw usageError('目标消息不是卡片')
-    const result = await this.publish(roomId, randomUUID(), {
+    const replyId = resolveRoomIdempotencyId('podpost:agent:room:reply', idempotencyKey)
+    const result = await this.publish(roomId, replyId, {
       kind: 'info', title: 'Re: ' + message.card.title, content: text ?? '', tags: ['agent-result']
     }, files, { replyTo: id })
     await this.card('card_mark_handled', roomId, id, { handled: true })

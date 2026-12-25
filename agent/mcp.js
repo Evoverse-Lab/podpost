@@ -12,7 +12,7 @@ const { randomUUID } = require('node:crypto')
 const { isDeepStrictEqual } = require('node:util')
 const { loadConfig } = require('./lib/config')
 const { createActions } = require('./lib/actions')
-const { PodpostError, EXIT } = require('./lib/errors')
+const { PodpostError, EXIT, assertSafeContent } = require('./lib/errors')
 
 const { version: VERSION } = require('./package.json')
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -88,10 +88,11 @@ const CARD_TOOLS = [
       type: 'object',
       properties: {
         id: { type: 'string', description: '原卡片 ID' },
-        text: { type: 'string', description: '回复正文' },
+        text: { type: 'string', description: '回复正文（在 JS code-mode 沙箱中避免将正文变量命名为 content，以免与全局内置 helper 冲突；请改用 replyBody 等变量名或 text_file）' },
         text_file: { type: 'string', description: '从文件读取回复正文（与 text 二选一）' },
         files: { type: 'array', maxItems: 4, items: { type: 'string' }, description: '附件路径列表' },
-        no_status: { type: 'boolean', description: '不自动上报 done' }
+        no_status: { type: 'boolean', description: '不自动上报 done' },
+        idempotency_key: { type: 'string', minLength: 1, description: '可选幂等键，重试同一回复时复用可避免重复发送' }
       },
       required: ['id'],
       additionalProperties: false
@@ -106,10 +107,11 @@ const CARD_TOOLS = [
         to: { type: 'string', description: '收件人用户名' },
         kind: { type: 'string', enum: ['info', 'todo'] },
         title: { type: 'string', description: '标题' },
-        content: { type: 'string', description: '正文' },
+        content: { type: 'string', description: '正文（在 JS code-mode 沙箱中避免将正文变量命名为 content，以免与全局内置 helper 冲突；请改用 cardBody 等变量名或 content_file）' },
         content_file: { type: 'string', description: '从文件读取正文（与 content 二选一）' },
         tags: { type: 'array', items: { type: 'string' } },
-        files: { type: 'array', maxItems: 4, items: { type: 'string' }, description: '附件路径列表' }
+        files: { type: 'array', maxItems: 4, items: { type: 'string' }, description: '附件路径列表' },
+        idempotency_key: { type: 'string', minLength: 1, description: '可选幂等键，重试同一卡片时复用可避免重复发送' }
       },
       required: ['to', 'kind', 'title'],
       additionalProperties: false
@@ -367,6 +369,7 @@ async function handlePanelRpc(method, params = {}) {
     case 'chat.recall':
       return { added: 0 }
     case 'message.send': {
+      assertSafeContent(params.text ?? '')
       const id = typeof params.id === 'string' && params.id ? params.id : randomUUID()
       const result = await backend.request('POST', '/api/messages', {
         body: { id, to: params.to, type: 'text', text: params.text ?? '', origin: backend.origin() }
@@ -400,6 +403,7 @@ async function handlePanelRpc(method, params = {}) {
     case 'rooms.message':
       return backend.request('GET', `/api/rooms/${encodeURIComponent(params.roomId)}/messages/${encodeURIComponent(params.messageId)}`)
     case 'rooms.send': {
+      assertSafeContent(params.text ?? '')
       const id = typeof params.id === 'string' && params.id ? params.id : randomUUID()
       return backend.request('POST', `/api/rooms/${encodeURIComponent(params.roomId)}/messages`, {
         body: {

@@ -796,5 +796,7 @@ export const english: Readonly<Record<string, string>> = {
   "查看 Bot 状态（{0}）": "Bot Status ({0})",
   "为 {0} 开启 MCP": "Enable MCP for {0}",
   "已接入 {0} 个 Agent": "{0} Agents connected",
-  "群聊已创建": "Group created"
+  "群聊已创建": "Group created",
+  "获取更新": "Get Update",
+  "关闭升级提示": "Dismiss upgrade notice"
 }
